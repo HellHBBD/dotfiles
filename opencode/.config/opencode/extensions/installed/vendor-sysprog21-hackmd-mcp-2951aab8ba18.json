@@ -17,16 +17,16 @@
     "binaryProvenance": "Local downloaded archive matches GitHub release digest; archive payload and extracted download are byte-identical to the installed binary. Release metadata/tag point to resolvedCommit. GitHub provenance attestation has not been independently verified.",
     "configPath": "~/.config/opencode/opencode.jsonc#mcp.hackmd",
     "launcherPath": "~/.config/opencode/scripts/knowledge-mcp-launcher.py",
-    "scope": "global runtime, all 14 pinned tools available only in hackmd-manager via the hackmd skill",
+    "scope": "global runtime, four direct Plan read tools and all 14 pinned tools in the Build hackmd-manager",
     "namespaceOverride": "User explicitly requested MCP key hackmd; runtime retains vendor-sysprog21 namespace.",
     "backupRevision": "d18d72faecd1a05afa75439834ae54fa30526d31",
     "backupPath": "Original ~/.local/bin/hackmd-mcp and ~/Downloads/hackmd-mcp-install retained; no previous managed runtime.",
-    "reviewedAt": "2026-10-20",
+    "reviewedAt": "2026-10-22",
     "riskClassification": "medium",
     "governed": true,
     "securityReview": {
         "scope": "Existing startup/env/API/launcher review, plus source review of all 14 tool contracts, note update/delete/restore handlers, folder mutations/read-back, image upload validation, pull/push/untrack and pinned-root local-file policy. No upstream build or installation executed.",
-        "controls": ["Fixed HTTPS API https://api.hackmd.io/v1", "Explicit workspace ~/obsidian/HackMD with server-side pinned-root path confinement", "Private cwd/home/sync state; HACKMD_MCP_OTEL=0; minimal inherited env", "All 14 current tools explicitly allowed only in hackmd-manager; only the hackmd skill may be loaded; no shell/filesystem/browser/Task fallback", "Global hackmd_* denial retained; unknown future tools remain denied", "Skill uses expected_hash/context patches, safe sync and accurate partial-result reporting; Build edits local content between sync calls"],
+        "controls": ["Fixed HTTPS API https://api.hackmd.io/v1", "Explicit workspace ~/obsidian/HackMD with server-side pinned-root path confinement", "Private cwd/home/sync state; HACKMD_MCP_OTEL=0; minimal inherited env", "Plan directly allows exactly get_me/list_notes/get_note/list_folders and cannot delegate to the full manager", "Build delegates all 14 current tools to hackmd-manager; only its hackmd skill may be loaded; no shell/filesystem/browser/Task fallback", "Global hackmd_* denial retained; unknown future tools remain denied", "Skill uses expected_hash/context patches, safe sync and accurate partial-result reporting; Build edits local content between sync calls"],
         "limitations": ["Not an OS sandbox; skill instructions are not enforced argument-level restrictions", "All 14 tools include remote deletion, permission changes, full-body replacement and image publication; these are available within hackmd-manager", "Hash checks do not provide atomic conditional writes; concurrent edits can still race", "Images have no deletion tool; some folder and sharing operations are unsupported by the upstream API", "Account/team/note content may be private", "No fresh registry vulnerability scan or independent attestation verification performed"]
     },
     "hostRuntime": {"python": "3.14.8-1", "glibc": "2.44+r50+g1848099f063e-1", "ca-certificates": "20240618-1"},
@@ -38,5 +38,13 @@
         "backupRevision": "82ed74910be91a96c9511e5f3668e12c17534437",
         "authorization": "User explicitly selected all HackMD MCP functions and approved implementation; current pinned runtime retained.",
         "verification": "PASS: OpenCode 1.19.3 manager/skill discovery and 89 resolved permission decisions; pinned launcher integrity, MCP stdio handshake and exact 14-tool catalog/allowlist parity. Catalog check used a dummy credential; no tools/call, remote API or model calls. Test MCP process stopped. Token validity, remote business operations and live delegated workflows NOT TESTED."
+    },
+    "modePermissions": {
+        "updatedAt": "2026-10-22",
+        "backupRevision": "35c00c97fa5bfff6db6c9543bc01dc177824507e",
+        "planTools": ["hackmd_hackmd_get_me", "hackmd_hackmd_list_notes", "hackmd_hackmd_get_note", "hackmd_hackmd_list_folders"],
+        "buildAgent": "hackmd-manager",
+        "planDelegation": "deny",
+        "verification": "PASS: part of 340 resolved permission decisions across seven agents in OpenCode 1.19.3. Plan directly allows exactly four HackMD read tools, blocks the other ten and manager delegation; Build delegates the complete 14-tool manager. Mode-aware skill and manifest allowlist discovered and checked. Metadata only; live Plan reads and mode-switched delegation NOT TESTED. Historical runtime/catalog results above are unchanged."
     }
 }

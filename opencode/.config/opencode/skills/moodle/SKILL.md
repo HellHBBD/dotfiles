@@ -7,7 +7,7 @@ description: Use when the user asks to read NCKU Moodle courses, grades or sched
 
 ## Execution Scope
 
-The execution agent is `moodle-manager`. The pinned server exposes these exact
+The Build execution agent is `moodle-manager`. The pinned server exposes these exact
 22 OpenCode tools:
 
 - `moodle_whoami`
@@ -33,11 +33,34 @@ The execution agent is `moodle-manager`. The pinned server exposes these exact
 - `moodle_call_ws_function`
 - `moodle_list_functions`
 
-If the current agent lacks these tools, delegate the user's target and requested
-operation to `moodle-manager` only when Task permissions permit. Include intended
+In Plan, use the directly available read tools only:
+
+- `moodle_whoami`, `moodle_list_courses`, `moodle_get_course_overview`
+- `moodle_get_assignment`, `moodle_get_grades`, `moodle_get_schedule`
+- `moodle_get_forum_discussions`, `moodle_get_discussion_posts`
+- `moodle_get_notifications`, `moodle_get_conversations`
+- `moodle_get_user`, `moodle_search_users`, `moodle_get_quiz_attempts`
+- `moodle_list_functions`
+
+Plan must not submit, post, send messages, upload or download files. `fetch_file`
+is Build-only because supported document conversions create temporary files.
+`call_ws_function` is also Build-only, even for a nominally read-only function:
+that same generic tool can perform writes, and no function-argument guard is
+installed. Plan may list available functions and describe a proposed raw call,
+but must not execute it. Plan must not delegate to `moodle-manager` to get around
+this limit.
+
+In Build, if the current agent lacks the full tools, delegate the user's target
+and requested operation to `moodle-manager` only when Task permissions permit. Include intended
 text, local paths, recipient/destination and relevant user decisions. Otherwise
 report the scope limitation. This skill grants neither tool access nor
 delegation rights. Do not delegate again when already `moodle-manager`.
+
+The write, file-processing and raw-call instructions below apply to Build and its
+manager. If Plan's direct read tools are missing, report the current mode/tool
+loading limitation. This Token integration does not use browser-login state;
+the fixed site is already configured. Configuration changes require a complete
+OpenCode restart before they become available in an existing installation.
 
 The launcher enables the full catalog with `MOODLE_READ_ONLY=0` and an empty
 `MOODLE_DISABLE_TOOLS`. Availability of a tool does not prove that this site's

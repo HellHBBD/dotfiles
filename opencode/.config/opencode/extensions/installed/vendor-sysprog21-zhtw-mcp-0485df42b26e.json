@@ -15,16 +15,16 @@
     "binaryProvenance": "User build: installed binary byte-identical to ~/zhtw-mcp/target/release/zhtw-mcp; checkout clean at resolvedCommit; release fingerprints record default/native/translate. This is local build evidence, not a reproducible-build attestation.",
     "configPath": "~/.config/opencode/opencode.jsonc#mcp.zhtw",
     "launcherPath": "~/.config/opencode/scripts/knowledge-mcp-launcher.py",
-    "scope": "global runtime, zhtw-reviewer-only tool access via the zhtw skill",
+    "scope": "global runtime, direct Plan text checking/proposals and Build zhtw-reviewer access via the zhtw skill",
     "namespaceOverride": "User explicitly requested MCP key zhtw; runtime retains vendor-sysprog21 namespace.",
     "backupRevision": "d18d72faecd1a05afa75439834ae54fa30526d31",
     "backupPath": "Original ~/.local/bin/zhtw-mcp retained; no previous managed runtime.",
-    "reviewedAt": "2026-10-20",
+    "reviewedAt": "2026-10-22",
     "riskClassification": "medium",
     "governed": true,
     "securityReview": {
         "scope": "Existing startup/config/dispatcher/egress/sampling/cache/build/pin review, plus all 28 input parameter definitions, fix tiers, report/gate serialization, UTF-8 patch rendering, conversion coordinate handling and local handoff guidance. No upstream build or installation executed.",
-        "controls": ["ZHTW_NO_NETWORK=1 enforced by launcher", "Explicit first-party project config and private state/home", "Only zhtw_zhtw allowed in zhtw-reviewer; only the zhtw skill may be loaded", "Local lint/fix/gate guidance covers all advertised parameters; persistence goes through Build or the appropriate manager and a recheck of actual saved text", "No CLI, hooks or installer execution at startup; no new providers or resource permissions"],
+        "controls": ["ZHTW_NO_NETWORK=1 enforced by launcher", "Explicit first-party project config and private state/home", "Plan directly allows zhtw_zhtw for checks/corrected-text proposals, with no persistence or reviewer delegation", "Build delegates to zhtw-reviewer with only zhtw_zhtw and the zhtw skill", "Local lint/fix/gate guidance covers all advertised parameters; persistence goes through Build or the appropriate manager and a recheck of actual saved text", "No CLI, hooks or installer execution at startup; no new providers or resource permissions"],
         "limitations": ["Not an OS sandbox", "Judgment/cache state may be written", "MCP sampling can ask the host model when supported; no independent provider key is configured; ZHTW_NO_NETWORK disables Google Translate rather than host sampling", "Automatic Simplified-to-Traditional conversion can change returned text and coordinates even in lint-only mode", "Pinned fix_output=patch implementation emits UTF-8 byte-offset TSV despite upstream JSON-array wording; failed gates return a valid report with MCP isError=true", "ignore_terms downgrades findings to Info but does not necessarily prevent automatic fixes; glossary.proper_nouns suppresses matching findings", "Generic reference resources/prompts and CLI-only configuration/hooks are not integrated into the scoped agent", "No fresh registry vulnerability scan or reproducible-build verification performed", "Source build.rs installs Git hooks when compiled in a checkout; no build/install scripts were executed during integration"]
     },
     "hostRuntime": {"python": "3.14.8-1", "glibc": "2.44+r50+g1848099f063e-1", "gcc-libs": "16.2.1+r23+gd564253eb6c8-1"},
@@ -36,5 +36,13 @@
         "backupRevision": "82ed74910be91a96c9511e5f3668e12c17534437",
         "authorization": "User approved full local-rule parameter guidance and review-fix-save-recheck workflow; external translation disabled and runtime/source/dependency pins retained.",
         "verification": "PASS: OpenCode 1.19.3 reviewer/skill discovery and 23 resolved permission decisions; actual pinned launcher integrity, stdio handshake, exact one-tool catalog and documentation of all 28 parameters. Fifty synthetic calls pass across four fix tiers, Simplified conversion, gates, exact UTF-8 TSV reconstruction, search/replace, temporary-file save/recheck, code/quote protection, glossary/ignore/consistency, all tested policy enum values, style/metrics/output modes and invalid-input/size/conflicting-output rejections. verify=true is rejected as network_disabled before scanning. No sampling capability advertised, credentials supplied, external verification or remote-note writes; MCP process stopped. Host-model sampling, natural-language routing and live delegated persistence NOT TESTED."
+    },
+    "modePermissions": {
+        "updatedAt": "2026-10-22",
+        "backupRevision": "35c00c97fa5bfff6db6c9543bc01dc177824507e",
+        "planTools": ["zhtw_zhtw"],
+        "buildAgent": "zhtw-reviewer",
+        "planDelegation": "deny",
+        "verification": "PASS: part of 340 resolved permission decisions across seven agents in OpenCode 1.19.3. Plan directly allows zhtw_zhtw and its skill but blocks persistence and reviewer delegation; Build delegates the existing scoped reviewer. Mode-aware skill/manifest and unchanged ZHTW_NO_NETWORK=1 checked. Metadata only; live mode-switched use and host sampling NOT TESTED. Historical synthetic local-rule tests above remain applicable."
     }
 }

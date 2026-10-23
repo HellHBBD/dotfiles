@@ -3,7 +3,7 @@
     "installationId": "knowledge-skills-local",
     "componentType": "skills-and-scoped-agents",
     "origin": "First-party local guidance split from the local knowledge-reader integration; no upstream skill or agent copied.",
-    "scope": "global skill discovery with per-agent MCP isolation",
+    "scope": "global skill discovery, exact direct Plan read tools and scoped Build agents",
     "components": [
         {"skill": "zhtw", "targetPath": "~/.config/opencode/skills/zhtw/SKILL.md", "agentPath": "~/.config/opencode/agents/zhtw-reviewer.md", "runtimeRecord": "vendor-sysprog21-zhtw-mcp-0485df42b26e.json"},
         {"skill": "hackmd", "targetPath": "~/.config/opencode/skills/hackmd/SKILL.md", "agentPath": "~/.config/opencode/agents/hackmd-manager.md", "runtimeRecord": "vendor-sysprog21-hackmd-mcp-2951aab8ba18.json"},
@@ -14,7 +14,7 @@
     "backupRevision": "d18d72faecd1a05afa75439834ae54fa30526d31",
     "backupPath": null,
     "governed": true,
-    "notes": "Skill loading does not grant MCP or Task rights. Exact per-agent overrides isolate the three globally denied MCP families. HackMD and Moodle managers expose their full pinned tool catalogs; the Moodle launcher also removes its previous router restrictions. External translation, runtime pins and credentials keep their existing configuration.",
+    "notes": "Skill loading does not grant MCP or Task rights. The three MCP families remain globally denied. Plan has exact direct read overrides; Build delegates full operations to the existing managers/reviewer. Plan cannot delegate to those agents. Moodle conversion, file transfer and raw Web Services stay Build-only. Runtime pins, credentials and the external-translation prohibition are preserved. Earlier verification entries are historical snapshots before this mode split.",
     "verification": "Historical read-only baseline: all three skills and agents discovered by OpenCode 1.19.3; 112 resolved permission decisions passed before HackMD full-tool expansion. Natural-language selection and live delegated tool calls have not been tested.",
     "scopeUpdate": {
         "updatedAt": "2026-10-20",
@@ -33,5 +33,15 @@
         "backupRevision": "82ed74910be91a96c9511e5f3668e12c17534437",
         "scope": "User approved full local lint/fix/gate parameter guidance and read-review-save-recheck handoffs. zhtw-reviewer retains its single tool and returns edits to Build or the appropriate manager. Google Translate verification remains disabled; no new provider, generic resource rights or upstream prompt installation.",
         "verification": "PASS: OpenCode 1.19.3 discovers the updated reviewer/skill; 23 resolved permission decisions preserve exact tool, Build routing and Plan/cross-agent/fallback isolation. Pinned runtime advertises one tool and all 28 parameters are documented. Fifty synthetic tool calls cover local modes/policy enums, guards, report formats and a temporary-file save/recheck. Google verification is refused with network_disabled; no sampling capability, API credentials, external verification or remote-note writes used. MCP process stopped. Natural-language/live model-delegated persistence and host sampling NOT TESTED."
+    },
+    "modePermissions": {
+        "updatedAt": "2026-10-22",
+        "backupRevision": "35c00c97fa5bfff6db6c9543bc01dc177824507e",
+        "authorization": "User approved strict read-only Plan access and full Build operations for zhtw, HackMD and Moodle.",
+        "configPath": "~/.config/opencode/opencode.jsonc#agent",
+        "plan": "Direct zhtw_zhtw for text checks/proposals; four HackMD and 14 Moodle read tools; all three skills allowed; delegation to full-function agents denied.",
+        "build": "Explicit delegation to zhtw-reviewer, hackmd-manager and moodle-manager; existing exact full catalogs and per-family isolation retained.",
+        "limitations": "Tool permissions are not an OS sandbox or an argument-level read-only filter. Plan excludes Moodle fetch_file, download_file, upload_file and call_ws_function, and all HackMD sync mutations. Private runtime logs/caches remain implementation state; zhtw host sampling is separate from disabled Google verification.",
+        "verification": "PASS: OpenCode 1.19.3 discovery and 340 resolved permission decisions across Plan, Build, three MCP agents and two read-only review agents. Plan has exactly 19 direct tools (zhtw 1, HackMD 4, Moodle 14), all three skills, no manager/reviewer delegation, and no edits; other catalog/future tools denied. Build retains exact full-agent delegation/catalogs; review-agent transitive delegation denied. Skills and per-runtime Plan allowlists match resolved permissions. Prettier and whitespace checks pass. Metadata only: no MCP processes, authenticated API calls, model calls or business operations; live natural-language routing and mode-switched calls NOT TESTED."
     }
 }

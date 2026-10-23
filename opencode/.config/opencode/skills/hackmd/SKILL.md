@@ -7,7 +7,7 @@ description: Use when the user asks to find, read, create, edit, delete or resto
 
 ## Execution Scope
 
-The execution agent is `hackmd-manager`. OpenCode prefixes the server's tool
+The Build execution agent is `hackmd-manager`. OpenCode prefixes the server's tool
 names with `hackmd_`; the exact available names are:
 
 - `hackmd_hackmd_get_me`
@@ -25,11 +25,24 @@ names with `hackmd_`; the exact available names are:
 - `hackmd_hackmd_push_note`
 - `hackmd_hackmd_untrack_note`
 
-If the current agent lacks those tools, delegate the user's target and requested
-operation to `hackmd-manager` only when Task permissions permit. Include the
+In Plan, use only these four directly available tools: `hackmd_hackmd_get_me`,
+`hackmd_hackmd_list_notes`, `hackmd_hackmd_get_note` and
+`hackmd_hackmd_list_folders`. Reading a note, listing tracked notes and checking
+sync status are allowed. Do not create, edit, delete, upload, pull, push or untrack;
+pulling also writes local content and tracking state. Return an operation plan or
+edit proposal for Build when the request needs a write. Plan must not delegate
+to `hackmd-manager` to perform either reads or writes.
+
+In Build, if the current agent lacks the full tools, delegate the user's target
+and requested operation to `hackmd-manager` only when Task permissions permit. Include the
 intended edits, workspace, local paths and relevant user decisions. Otherwise
 report the scope limitation. This skill grants neither tool access nor delegation
 rights. Do not delegate again when already running as `hackmd-manager`.
+
+The mutation and synchronization instructions below apply to Build and its
+manager. If Plan's direct read tools are missing, report the current mode/tool
+loading limitation; the configured Token integration does not need browser-login
+screenshots. Reloading configuration requires a complete OpenCode restart.
 
 Act on the user's requested operation. Ask a focused question when its target or
 effect is ambiguous. Set tool confirmation flags when the corresponding action
