@@ -1,12 +1,14 @@
 return {
 	'nvim-treesitter/nvim-treesitter',
-	branch = 'master',
+	branch = 'main',
 	lazy = false,
 	build = ':TSUpdate',
-	main = 'nvim-treesitter.configs',
 
-	opts = {
-		ensure_installed = {
+	config = function()
+		local treesitter = require('nvim-treesitter')
+
+		-- Parsers to install
+		local parsers = {
 			'bash',
 			'c',
 			'diff',
@@ -20,11 +22,14 @@ return {
 			'vimdoc',
 			'rust',
 			'python',
-		},
-		auto_install = true,
-		highlight = {
-			enable = true,
-			additional_vim_regex_highlighting = {
+		}
+
+		-- Install missing parsers
+		treesitter.install(parsers)
+
+		-- Enable Tree-sitter highlighting
+		vim.api.nvim_create_autocmd('FileType', {
+			pattern = {
 				'bash',
 				'c',
 				'diff',
@@ -32,14 +37,17 @@ return {
 				'lua',
 				'luadoc',
 				'markdown',
-				'markdown_inline',
 				'query',
 				'vim',
 				'vimdoc',
 				'rust',
 				'python',
 			},
-		},
-		-- indent = { enable = true},
-	},
+			callback = function(args)
+				pcall(vim.treesitter.start, args.buf)
+			end,
+		})
+
+		-- Tree-sitter indentation remains disabled
+	end,
 }
