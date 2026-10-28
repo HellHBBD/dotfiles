@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "installationId": "graphify-command-9f25a3aaa105",
   "sourceUrl": "https://github.com/Graphify-Labs/graphify",
-  "requestedRef": "v0.9.35",
-  "resolvedCommit": "9f25a3aaa1050913c2d8a1b9f0b0f0ed18296abd",
+  "requestedRef": "v0.9.95",
+  "resolvedCommit": "92741d162b2094ffc2fed58cfbd8ee823e9da62c",
   "componentType": "command",
   "originalSourcePath": "graphify/skill-opencode.md",
   "targetPath": "~/.config/opencode/commands/graphify.md",
@@ -12,8 +12,16 @@
   "scope": "global",
   "riskClassification": "high",
   "installedAt": "2026-08-09T13:17:36+08:00",
-  "backupRevision": "baseline-local-policy-skill-routing-20260810",
-  "backupPath": "~/.local/share/opencode-extension-manager/backups/graphify-command-9f25a3aaa105/baseline-local-policy-skill-routing-20260810",
+  "updatedAt": "2026-10-24",
+  "backupRevision": "6a3139f441964211f15aad50f94fe33df435e4ff",
+  "backupPath": null,
+  "previousBaseline": {
+    "requestedRef": "v0.9.35",
+    "resolvedCommit": "9f25a3aaa1050913c2d8a1b9f0b0f0ed18296abd",
+    "backupRevision": "baseline-local-policy-skill-routing-20260810",
+    "backupPath": "~/.local/share/opencode-extension-manager/backups/graphify-command-9f25a3aaa105/baseline-local-policy-skill-routing-20260810"
+  },
   "governed": true,
-  "notes": "Restricted command wrapper for the user-approved short name. It reloads the paired Graphify skill for each invocation and routes active-workspace builds and refreshes only through automatically allowed graphify extract --code-only --no-cluster."
+  "notes": "Restricted command wrapper for the user-approved short name; stable installation ID retained across updates. It reloads the paired 0.9.95 Graphify skill for each invocation, retains explicit slash-command authorization, and routes builds/refreshes only through graphify extract --code-only --no-cluster with host resource guards. Local pre/postchecks use the paired first-party verifier: deterministic source references/annotations are distinct from semantic nodes, import hints and unused media inventory. No installation, remote backend, hook or MCP activation. Pre-update files are recoverable from backupRevision at their repository paths; older local backups are historical.",
+  "verification": "CLI, skill, command and records agree on 0.9.95 and resolved release commit. The paired ast-source-v2 verifier passed 18 regression tests and read-only source/format verification of the explicitly named issue-159 graph. No graph extraction/query, package installation or model call performed."
 }

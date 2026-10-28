@@ -25,6 +25,17 @@ to the skill's prechecks and postchecks, use only:
 graphify extract <workspace> --code-only --no-cluster
 ```
 
-Queries remain supported only as allowed by the loaded skill.
+Apply the host-required `guard-run` and finite timeout from the skill around
+extraction; the Graphify arguments above stay unchanged.
 
-Do not install or upgrade software. Do not access networks, credentials, environment variables, hooks, plugins, MCP, watchers, databases, or non-code corpus files.
+The local integration is reviewed for CLI 0.9.95; the loaded skill performs
+the version check and defines the accepted graph/manifest shapes. Queries
+remain supported only as allowed by that skill. Treat allowed external-import
+stubs as traversal hints, never as verified source files.
+Use the paired first-party `scripts/graphify-verify.py` for local prechecks and
+postchecks. AST dependency references and source rationale annotations are
+reviewed structural nodes; an unused media inventory row is not indexed content.
+Do not infer semantic pollution or prescribe a clean rebuild from `file_type`
+alone. Report actual verifier failures.
+
+Do not install or upgrade software. Do not access networks, credentials, environment variables, hooks, plugins, MCP, watchers, databases, or non-code corpus contents. Inventory metadata may be checked only as specified by the paired verifier.
