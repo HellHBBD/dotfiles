@@ -130,3 +130,13 @@ export MANPAGER='nvim +Man!'
 # This section can be safely removed at any time if needed.
 test -r '/home/hellhbbd/.opam/opam-init/init.sh' && . '/home/hellhbbd/.opam/opam-init/init.sh' >/dev/null 2>/dev/null || true
 # END opam configuration
+
+export QSYS_ROOTDIR="$HOME/intelFPGA_lite/20.1/quartus/sopc_builder/bin"
+
+# Quartus Prime Lite 20.1.1
+export QUARTUS_ROOTDIR="$HOME/intelFPGA_lite/20.1/quartus"
+export PATH="$QUARTUS_ROOTDIR/bin:$PATH"
+
+# ModelSim Intel FPGA Starter 20.1.1
+export MODELSIM_HOME="$HOME/intelFPGA_lite/20.1/modelsim_ase"
+export PATH="$MODELSIM_HOME/bin:$PATH"
