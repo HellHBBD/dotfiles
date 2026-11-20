@@ -141,15 +141,22 @@ re-read the source before applying a proposal made in Plan.
 
 1. The calling Build agent obtains the requested source under its existing
    permissions, then delegates its exact text, format, desired changes and
-   source identity to `zhtw-reviewer`. For HackMD it first uses `hackmd-manager`
-   to read the note or pull its tracked Markdown.
+   source identity to `zhtw-reviewer`. For HackMD review-only requests, it first
+   uses `hackmd-manager` to read the note. For requested body edits to be saved,
+   default to the `hackmd` skill's pre-edit synchronization rules through
+   `hackmd-manager`, then read the synchronized local Markdown for review. Keep
+   pending local edits and resolve conflicts before applying corrections.
 2. The reviewer returns findings, corrected text or an explicit edit proposal
    and unresolved decisions. Review-only or proposal-only requests stop here.
 3. If the user requested saving, Build checks that the source has not changed,
    applies only the intended changes and preserves unrelated content. For a
-   direct HackMD update, Build passes the changes and read-time body hash to
-   `hackmd-manager`; for an Obsidian-tracked note, Build edits the local file
-   and delegates a safe push. Resolve changed sources/conflicts before writing.
+   HackMD body edit, Build edits the synchronized local file and delegates a
+   safe push. Only an explicitly requested remote-only edit uses a direct
+   update: pass the changes and read-time body hash to `hackmd-manager`, then
+   safely refresh any tracked local copy as required by the `hackmd` skill.
+   Resolve changed sources/conflicts before writing. If a review-only request
+   later becomes a save request, perform synchronization and revalidate the
+   proposal against the current source before applying it.
 4. Build reads the actual saved local text, or obtains the saved remote text
    through the manager, then delegates a `fix_mode: none` recheck with the same
    applicable policy. Report remaining issues and actual persistence status.

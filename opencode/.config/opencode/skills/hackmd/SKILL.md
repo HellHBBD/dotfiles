@@ -73,7 +73,11 @@ overwrite content or change sharing.
 - Inspect `unconfirmed_fields` and `folder_placement_confirmed`. Report fields
   the API did not confirm and use an update to correct them; never create the
   note again to repair metadata or after an uncertain creation result.
-- Before any existing-note update, including metadata-only updates, fetch it
+- Existing-note body edits default to the synchronized local workflow below,
+  including wording fixes and image Markdown insertion. Direct remote body
+  updates are an exception for an explicitly requested remote-only edit; do not
+  choose that route merely to skip synchronization.
+- Before any direct existing-note update, including metadata-only updates, fetch it
   and pass its `body_hash` as `expected_hash`. Prefer a context-checked `patch`
   using the exact returned `patch_path`. This patch uses `*** Begin Patch`,
   `*** Update File: ...` and `@@` hunks; GNU line-range headers are not anchors.
@@ -118,6 +122,36 @@ overwrite content or change sharing.
 
 ## Local Synchronization
 
+- In the default local workflow, before editing an existing note's body, resolve
+  its note identity, workspace and tracked local path. Use the tracked mapping
+  rather than guessing a path from its title. Synchronize only the requested
+  note, not the whole workspace.
+- For a tracked file, use `get_note(local_path=...)` to inspect current local,
+  remote and baseline state before applying edits. Handle the observed state:
+    - Both sides match: begin editing after the fresh status check; no redundant
+      pull is required.
+    - Only remote changed: pull the current remote body before editing locally.
+      Set `overwrite_local` only after confirming there are no local changes.
+    - Only local changed: preserve those edits and confirm the remote still
+      matches the baseline. Continue with the requested edit only when its push
+      scope includes the existing changes; ask if that scope is unclear. Do not
+      pull over them or push unrelated pending work without authorization.
+    - Both sides changed, or the baseline/state is unverified: preserve local
+      content, obtain the remote version and resolve the differences first. Use
+      the supported merge handoff below when available; otherwise report the
+      blocker. Do not discard local changes or force a push to clear a conflict.
+- For an untracked note, pull to an agreed absolute path to establish its
+  baseline before editing. If the destination already exists, inspect and
+  preserve its content before deciding how to reconcile it; do not overwrite
+  it merely to create tracking state. Ask when the destination is ambiguous.
+- A failed or uncertain pre-edit synchronization check blocks applying edits.
+  After synchronization, Build reads the actual local file and applies only
+  the requested changes. Retain unrelated Markdown, frontmatter and formatting.
+  Safe push remains necessary because the remote can change during editing.
+- Metadata-only updates need a fresh remote read and hash check, not a local
+  body rewrite. After an explicitly requested direct remote body update to a
+  tracked note, safely refresh its local copy without overwriting pending local
+  edits; report a partial result if the local copy cannot be synchronized.
 - Use absolute paths under `/home/hellhbbd/obsidian/HackMD`; the launcher fixes
   this workspace and a separate private sync-state directory. Do not inspect or
   edit sync sidecars directly. Local file access remains confined by the server.
@@ -139,8 +173,12 @@ overwrite content or change sharing.
   pull/push requests above 5 MiB also need `confirm_large_file`.
 - A pushed/no-op response's `body_hash` and `remote_timestamp` confirm the
   observed synchronization state; do not claim the remote can no longer change.
+  If there is no content change to publish, report that without forcing a write.
   If a remote write succeeded but local state could not be saved, report that
   partial result and recover with a pull after preserving any local changes.
+- Report the note title/URL, relevant local path and actual outcome: local-only
+  edits, confirmed synchronization, unresolved conflict, or partial/uncertain
+  result. Do not call a successful local save a successful remote update.
 - `untrack_note` takes the internal ID and workspace from `source: tracked`,
   with `confirm: true`. It removes private sync metadata and baseline only,
   preserving both the local Markdown and the remote note.
