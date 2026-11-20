@@ -41,6 +41,13 @@
 
 ## Bash command dispatch
 
+- Worktree runtime data and conversation history outlive Git worktree cleanup.
+  Do not delete a runtime or database as routine cleanup.
+- Worktrees use native OpenCode permissions, not OS-level filesystem isolation.
+  Use the normal `guard-run` workflow above for expensive finite jobs. Existing
+  legacy sandbox sessions keep their components until they exit voluntarily;
+  start new work from a fresh native terminal rather than their inherited shell.
+
 - Execute each allowlisted command in its own Bash tool call.
 - Never combine commands with `&&`, `;`, `||`, pipes, redirects, command substitutions, or backgrounding merely for convenience.
 - Dispatch independent commands as separate parallel tool calls.

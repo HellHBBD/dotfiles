@@ -14,9 +14,6 @@ permission:
     webfetch: deny
     websearch: deny
     mobile: deny
-    external_directory:
-        "*": deny
-        "~/.local/share/worktrees/**": allow
     bash:
         "*": deny
         "git status --short*": allow

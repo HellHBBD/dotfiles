@@ -8,9 +8,6 @@ readonly EXIT_SESSION=5
 readonly EXIT_MERGE=6
 readonly EXIT_CLEANUP=7
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-readonly SCRIPT_DIR
-readonly WORKTREE_BIN_DIR="$SCRIPT_DIR/../libexec/dotfiles/worktree-bin"
 WORKTREE_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/worktrees"
 DEFAULT_INITIALIZATION_PROMPT='初始化 worktree 工作階段。請勿讀取或修改檔案、執行工具或開始工作，只回覆「已初始化」。'
 
@@ -28,15 +25,6 @@ merge_target_clean=true
 merge_target_changes_json='[]'
 merge_warnings_json='[]'
 merge_cleanup_warnings_json='[]'
-sandbox_worktree=''
-sandbox_git_dir=''
-sandbox_git_common_dir=''
-sandbox_runtime_dir=''
-sandbox_data_home=''
-sandbox_state_home=''
-sandbox_cache_home=''
-sandbox_tmpdir=''
-sandbox_branch=''
 
 usage() {
     cat <<'EOF'
@@ -46,7 +34,7 @@ Usage:
 
 Commands:
   add <branch> [--base <ref>] [--agent <name>] [--prompt <text> |
-      --prompt-file <path>] [--title <title>] [--session | --no-session]
+      --prompt-file <path>] [--title <title>] [--herdr-only | --session | --no-session]
       [--wait | --detach]
   merge <branch...> [--target <branch>] [--delete | --keep]
   list
@@ -58,6 +46,9 @@ Global options:
   --json         Emit one JSON result document on stdout
   --dry-run      Print planned mutations without executing them
   --help         Show this help
+
+Add defaults to a Herdr terminal without starting OpenCode (--herdr-only).
+Use --session to initialize and launch OpenCode, or --no-session for Git only.
 
 Without a command, starts the interactive Gum interface.
 EOF
@@ -239,7 +230,8 @@ reset_add_options() {
     add_prompt_file=''
     add_prompt_provided=false
     add_title=''
-    add_session=true
+    add_herdr=true
+    add_session=false
     add_wait=true
 }
 
@@ -265,48 +257,16 @@ validate_add() {
         add_prompt="$(<"$add_prompt_file")"
     fi
 
+    if "$add_herdr" && ! "$dry_run"; then
+        command -v herdr >/dev/null 2>&1 ||
+            fail "$EXIT_USAGE" 'HERDR_NOT_FOUND' '找不到 herdr'
+        require_command jq
+    fi
+
     if "$add_session" && ! "$dry_run"; then
         command -v opencode >/dev/null 2>&1 ||
             fail "$EXIT_USAGE" 'OPENCODE_NOT_FOUND' '找不到 opencode'
-        command -v herdr >/dev/null 2>&1 ||
-            fail "$EXIT_USAGE" 'HERDR_NOT_FOUND' '找不到 herdr'
-        command -v bwrap >/dev/null 2>&1 ||
-            fail "$EXIT_USAGE" 'BWRAP_NOT_FOUND' '找不到 bwrap'
-        [[ -x "$WORKTREE_BIN_DIR/opencode" && -x "$WORKTREE_BIN_DIR/git" ]] ||
-            fail "$EXIT_USAGE" 'SANDBOX_WRAPPER_NOT_FOUND' "找不到 sandbox wrapper：$WORKTREE_BIN_DIR"
-        require_command jq
     fi
-}
-
-prepare_sandbox() {
-    local worktree_path="$1"
-    local branch="$2"
-
-    sandbox_worktree="$(realpath -e -- "$worktree_path")" || return 1
-    sandbox_git_dir="$(git -C "$sandbox_worktree" rev-parse --absolute-git-dir)" || return 1
-    sandbox_git_common_dir="$(git -C "$sandbox_worktree" rev-parse --git-common-dir)" || return 1
-    sandbox_git_dir="$(realpath -e -- "$sandbox_git_dir")" || return 1
-    sandbox_git_common_dir="$(realpath -e -- "$sandbox_git_common_dir")" || return 1
-    sandbox_runtime_dir="$project_dir/.opencode/$branch"
-    sandbox_data_home="$sandbox_runtime_dir/data"
-    sandbox_state_home="$sandbox_runtime_dir/state"
-    sandbox_cache_home="$sandbox_runtime_dir/cache"
-    sandbox_tmpdir="$sandbox_runtime_dir/tmp"
-    sandbox_branch="$branch"
-
-    mkdir -p "$sandbox_data_home" "$sandbox_state_home" "$sandbox_cache_home" "$sandbox_tmpdir"
-}
-
-run_sandboxed_opencode() {
-    WORKTREE_SANDBOX_WORKTREE="$sandbox_worktree" \
-        WORKTREE_SANDBOX_GIT_DIR="$sandbox_git_dir" \
-        WORKTREE_SANDBOX_GIT_COMMON_DIR="$sandbox_git_common_dir" \
-        WORKTREE_SANDBOX_DATA_HOME="$sandbox_data_home" \
-        WORKTREE_SANDBOX_STATE_HOME="$sandbox_state_home" \
-        WORKTREE_SANDBOX_CACHE_HOME="$sandbox_cache_home" \
-        WORKTREE_SANDBOX_TMPDIR="$sandbox_tmpdir" \
-        WORKTREE_SANDBOX_BRANCH="$sandbox_branch" \
-        "$WORKTREE_BIN_DIR/opencode" "$@"
 }
 
 open_herdr_workspace() {
@@ -331,7 +291,7 @@ initialize_opencode_session() {
     local worktree_path="$1"
     local session_title="$2"
 
-    if ! run_sandboxed_opencode run --pure --format json --dir "$worktree_path" --title "$session_title" \
+    if ! opencode run --pure --format json --dir "$worktree_path" --title "$session_title" \
         --agent "$add_agent" "$add_prompt" >"$session_log" 2>&1; then
         return 1
     fi
@@ -340,51 +300,9 @@ initialize_opencode_session() {
     [[ -n "$session_id" ]]
 }
 
-configure_herdr_sandbox() {
-    local value
-    local assignment
-    local command=''
-    local sentinel="WORKTREE_SANDBOX_READY:${herdr_root_pane}:${session_id}"
-    local -a names=(
-        WORKTREE_SANDBOX_WORKTREE
-        WORKTREE_SANDBOX_GIT_DIR
-        WORKTREE_SANDBOX_GIT_COMMON_DIR
-        WORKTREE_SANDBOX_DATA_HOME
-        WORKTREE_SANDBOX_STATE_HOME
-        WORKTREE_SANDBOX_CACHE_HOME
-        WORKTREE_SANDBOX_TMPDIR
-        WORKTREE_SANDBOX_BRANCH
-        PATH
-    )
-    local -a values=(
-        "$sandbox_worktree"
-        "$sandbox_git_dir"
-        "$sandbox_git_common_dir"
-        "$sandbox_data_home"
-        "$sandbox_state_home"
-        "$sandbox_cache_home"
-        "$sandbox_tmpdir"
-        "$sandbox_branch"
-        "$WORKTREE_BIN_DIR:$PATH"
-    )
-    local index
-
-    for index in "${!names[@]}"; do
-        value="${values[index]}"
-        printf -v assignment '%s=%q' "${names[index]}" "$value"
-        command+="export $assignment; "
-    done
-    printf -v value '%q' "$sentinel"
-    command+="printf '%s\\n' $value"
-
-    herdr pane run "$herdr_root_pane" "$command" >&2 || return 1
-    herdr pane wait-output "$herdr_root_pane" --match "$sentinel" --timeout 30000 >&2
-}
-
 start_herdr_opencode() {
     local agent_name="wt-${BASHPID}"
 
-    configure_herdr_sandbox || return 1
     herdr agent start "$agent_name" --kind opencode --pane "$herdr_root_pane" -- \
         --session "$session_id" --agent "$add_agent" >>"$session_log" 2>&1
 }
@@ -397,6 +315,7 @@ add_branch() {
     local branch="$1"
     local worktree_path="$project_dir/$branch"
     local session_title
+    local reported_session=''
     local session_log
     local herdr_log=''
     local herdr_workspace=''
@@ -404,6 +323,9 @@ add_branch() {
     local session_id=''
 
     session_title="${add_title:-$branch}"
+    if "$add_session"; then
+        reported_session="$session_title"
+    fi
     validate_add "$branch" "$worktree_path"
 
     if "$dry_run"; then
@@ -414,28 +336,29 @@ add_branch() {
                 --arg base "$add_base" \
                 --arg session "$session_title" \
                 --arg agent "$add_agent" \
+                --argjson open_herdr "$add_herdr" \
                 --argjson create_session "$add_session" \
                 '{status: "DRY_RUN", command: "add", branch: $branch, worktree: $worktree,
                   operations: (["git worktree add -b " + $branch + " " + $worktree + " " + $base] +
-                   (if $create_session then ["create isolated OpenCode sandbox runtime",
-                     "herdr worktree open --path " + $worktree,
-                     "sandboxed opencode run --agent " + $agent,
-                     "configure Herdr sandbox environment",
-                     "herdr agent start --kind opencode"] else [] end)),
-                  session: $session}'
+                    (if $open_herdr then ["herdr worktree open --path " + $worktree] else [] end) +
+                    (if $create_session then ["opencode run --dir " + $worktree + " --agent " + $agent] else [] end) +
+                    (if $create_session then ["herdr agent start --kind opencode"] else [] end))} +
+                  (if $open_herdr then {herdr_workspace_title: $session} else {} end) +
+                  (if $create_session then {session: $session} else {} end)'
         else
             printf 'DRY RUN: git -C %q worktree add -b %q %q %q\n' \
                 "$repo_root" "$branch" "$worktree_path" "$add_base"
-            if "$add_session"; then
+            if "$add_herdr"; then
                 printf 'DRY RUN: herdr worktree open --cwd %q --path %q --label %q --no-focus\n' \
                     "$repo_root" "$worktree_path" "$session_title"
-                printf 'DRY RUN: create isolated OpenCode runtime under %q/.opencode/%q\n' \
-                    "$project_dir" "$branch"
-                printf 'DRY RUN: sandboxed opencode run --pure --format json --agent %q --dir %q\n' \
-                    "$add_agent" "$worktree_path"
-                printf 'DRY RUN: export sandbox environment in the Herdr root pane\n'
-                printf 'DRY RUN: herdr agent start wt-<pid> --kind opencode --pane <root-pane> -- --session <session-id> --agent %q\n' \
-                    "$add_agent"
+                if "$add_session"; then
+                    printf 'DRY RUN: opencode run --pure --format json --agent %q --dir %q\n' \
+                        "$add_agent" "$worktree_path"
+                fi
+                if "$add_session"; then
+                    printf 'DRY RUN: herdr agent start wt-<pid> --kind opencode --pane <root-pane> -- --session <session-id> --agent %q\n' \
+                        "$add_agent"
+                fi
             fi
         fi
         return
@@ -447,22 +370,22 @@ add_branch() {
         fail "$EXIT_WORKTREE" 'WORKTREE_CREATE_FAILED' "無法建立 worktree：$worktree_path"
     fi
 
-    if ! "$add_session"; then
+    if ! "$add_herdr"; then
         emit_add_result 'OK' "$branch" "$worktree_path" ''
         return
     fi
 
-    if ! prepare_sandbox "$worktree_path" "$branch"; then
-        emit_add_result 'WORKTREE_CREATED_SANDBOX_FAILED' "$branch" "$worktree_path" "$session_title"
-        exit "$EXIT_SESSION"
-    fi
-
     progress "建立 Herdr workspace：$session_title"
     if ! open_herdr_workspace "$worktree_path" "$session_title"; then
-        emit_add_result 'WORKTREE_CREATED_HERDR_FAILED' "$branch" "$worktree_path" "$session_title" "$herdr_log"
+        emit_add_result 'WORKTREE_CREATED_HERDR_FAILED' "$branch" "$worktree_path" "$reported_session" "$herdr_log"
         exit "$EXIT_SESSION"
     fi
     rm -f "$herdr_log"
+
+    if ! "$add_session"; then
+        emit_add_result 'OK' "$branch" "$worktree_path" '' '' "$herdr_workspace"
+        return
+    fi
 
     session_log="$(mktemp "${TMPDIR:-/tmp}/worktree-${project}-${branch//\//-}.XXXXXX.log")"
     if "$add_wait"; then
@@ -768,10 +691,7 @@ cleanup_branch() {
 
     worktree_runtime_dir="$project_dir/.opencode/$branch"
     if [[ -d "$worktree_runtime_dir" ]]; then
-        progress "移除 OpenCode sandbox runtime：$worktree_runtime_dir"
-        if ! rm -rf -- "$worktree_runtime_dir"; then
-            record_cleanup_warning "無法移除 OpenCode sandbox runtime：$worktree_runtime_dir"
-        fi
+        progress "保留既有 OpenCode 聊天記錄與 runtime：$worktree_runtime_dir"
     fi
 }
 
@@ -905,7 +825,7 @@ run_interactive() {
 
     while true; do
         printf 'Project: %s\nCurrent branch: %s\nWorktree root: %s\n\n' "$project" "$current_branch" "$project_dir"
-        action="$(gum choose 'add    建立 branch、worktree、Herdr workspace 和 OpenCode session' 'merge  選擇並合併 branch' 'quit   離開')" || exit 0
+        action="$(gum choose 'add    建立 branch、worktree 和 Herdr workspace' 'merge  選擇並合併 branch' 'quit   離開')" || exit 0
         clear
         case "$action" in
         add*) run_interactive_add ;;
@@ -954,11 +874,18 @@ run_add_command() {
             add_title="$2"
             shift 2
             ;;
+        --herdr-only)
+            add_herdr=true
+            add_session=false
+            shift
+            ;;
         --session)
+            add_herdr=true
             add_session=true
             shift
             ;;
         --no-session)
+            add_herdr=false
             add_session=false
             shift
             ;;

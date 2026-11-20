@@ -85,19 +85,26 @@ For an add request:
 7. When no branch is supplied, propose a concise `<slug>` from the confirmed
    title. Do not add a fixed prefix. If a meaningful unique slug cannot be
    produced, ask the user to name the branch. Validate it with the same dry run.
-8. Use the confirmed short title as the session title. For an explicit branch
+8. Use the confirmed short title as the Herdr workspace label. For an explicit branch
    list without a separate title, use the exact branch name. Preserve a supplied
    `--title` exactly.
-9. Show task titles, branch names, session titles, dry-run results, and exact
+9. Show task titles, branch names, Herdr workspace labels, dry-run results, and exact
    planned script invocations. Ask the user to confirm, revise, or cancel.
 
 After confirmation, invoke once per task in order:
 
 ```bash
 $HOME/.local/bin/worktree.sh add "<confirmed-branch>" \
-  --title "<confirmed-title>" \
-  --prompt "初始化 worktree 工作階段。請勿讀取或修改檔案、執行工具或開始工作，只回覆「已初始化」。"
+  --title "<confirmed-title>" --herdr-only
 ```
+
+The default is to open a normal Herdr terminal in the worktree,
+without initializing or launching OpenCode. OpenCode can be started manually
+there with `opencode`, using its normal storage and permissions. Do not inject
+sandbox variables, wrapper paths, or permission overrides. Do not supply an initialization
+prompt or start an OpenCode session unless the user explicitly requests
+`--session`; include that flag in both the dry run and confirmed invocation.
+Honor an explicit `--no-session` as Git-only creation without Herdr.
 
 Use quoted dynamic arguments. Preserve each script result and stop on the first
 failure; do not retry, force, clean up, or run other commands.
@@ -124,6 +131,8 @@ When deleting a registered worktree, the helper closes matching Herdr workspaces
 by exact checkout path before Git cleanup; a Herdr failure is a warning and does
 not stop the already-confirmed Git cleanup. Git merge success is the only
 criterion for cleanup; do not claim functional checks ran or passed.
+Cleanup preserves existing legacy OpenCode runtimes and all conversation history. Do not
+offer or perform runtime/database deletion as part of normal worktree cleanup.
 
 Before final confirmation, run only helper commands:
 
