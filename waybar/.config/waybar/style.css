@@ -22,6 +22,7 @@ window#waybar {
 #custom-clock,
 #custom-screenshot,
 #custom-colorpicker,
+#idle_inhibitor,
 #cpu,
 #memory,
 #pulseaudio,
@@ -43,8 +44,7 @@ window#waybar {
 #pulseaudio,
 #custom-wifi,
 #custom-bluetooth,
-#custom-battery,
-#custom-notifications {
+#custom-battery {
     padding: 0 3px;
 }
 
@@ -53,13 +53,14 @@ window#waybar {
     padding: 0 8px;
 }
 
+/* Fill the left half, leaving a small gap before the independently centered clock. */
+.modules-left {
+    margin-right: 8px;
+}
+
 #cpu,
 #memory {
     padding: 0 8px;
-}
-
-#custom-spacer {
-    min-width: 0;
 }
 
 /* Only the active workspace receives a pill background. */
@@ -101,10 +102,44 @@ window#waybar {
 
 /* Icon buttons keep the shared height and radius but have no text inset. */
 #custom-screenshot,
-#custom-colorpicker {
+#custom-colorpicker,
+#idle_inhibitor,
+#custom-notifications,
+#custom-screenshot label,
+#custom-colorpicker label,
+#custom-notifications label {
+    font-family: "JetBrainsMono Nerd Font Mono";
+    font-size: 13px;
     min-width: 24px;
     padding: 0;
     font-weight: 400;
+}
+
+/* Enlarge only the tool buttons; retain the notification icon's compact size. */
+#custom-screenshot,
+#custom-colorpicker,
+#idle_inhibitor,
+#custom-screenshot label,
+#custom-colorpicker label {
+    font-size: 16px;
+    min-width: 28px;
+}
+
+/* Custom modules style a GtkBox; size the inner label to center its glyph too. */
+#custom-screenshot label,
+#custom-colorpicker label,
+#custom-notifications label {
+    min-height: 24px;
+    margin: 0;
+}
+
+#idle_inhibitor.activated {
+    background: #5c9cf5;
+    color: #1e1e2e;
+}
+
+#idle_inhibitor.deactivated {
+    color: #a6adc8;
 }
 
 /* Groups only arrange their children; the last child defines the next group gap. */
@@ -140,8 +175,6 @@ window#waybar {
 }
 
 #custom-notifications {
-    min-width: 24px;
-    padding: 0;
     margin-right: 0;
 }
 

@@ -9,14 +9,14 @@
     "fixed-center": true,
     "expand-left": true,
 
-    "modules-left": ["custom/mpris", "custom/spacer", "hyprland/workspaces"],
-    "modules-center": ["custom/clock"],
-    "modules-right": [
+    "modules-left": [
+        "custom/mpris",
+        "custom/spacer",
+        "hyprland/workspaces",
         "group/tools",
-        "group/hardware",
-        "group/status",
-        "custom/notifications",
     ],
+    "modules-center": ["custom/clock"],
+    "modules-right": ["group/hardware", "group/status", "custom/notifications"],
 
     "hyprland/workspaces": {
         "format": "{id}",
@@ -26,7 +26,11 @@
     },
     "group/tools": {
         "orientation": "horizontal",
-        "modules": ["custom/screenshot", "custom/colorpicker"],
+        "modules": [
+            "custom/screenshot",
+            "custom/colorpicker",
+            "idle_inhibitor",
+        ],
     },
     "group/hardware": {
         "orientation": "horizontal",
@@ -42,16 +46,28 @@
         ],
     },
     "custom/screenshot": {
-        "format": " 󰄀",
+        "format": "󰄀",
+        "align": 0.5,
         "tooltip": true,
         "tooltip-format": "擷取選取區域",
         "on-click": "bash ~/.config/hypr/scripts/screenshot-area.sh",
     },
     "custom/colorpicker": {
-        "format": " 󰈋",
+        "format": "󰈋",
+        "align": 0.5,
         "tooltip": true,
         "tooltip-format": "取色並複製到剪貼簿",
         "on-click": "hyprpicker -a",
+    },
+    "idle_inhibitor": {
+        "format": "{icon}",
+        "format-icons": {
+            "activated": "",
+            "deactivated": "",
+        },
+        "start-activated": false,
+        "tooltip-format-activated": "Keep awake: dimming and auto-off paused. Click to resume.",
+        "tooltip-format-deactivated": "Auto-off enabled: dim after 5 min, screen off after 11 min. Click to keep awake.",
     },
     "cpu": {
         "interval": 5,
@@ -133,13 +149,14 @@
         "exec": "swaync-client -swb",
         "return-type": "json",
         "format": "{icon}",
+        "align": 0.5,
         "format-icons": {
-            "notification": " ",
-            "none": " 󰂛",
-            "dnd-notification": " ",
-            "dnd-none": " ",
-            "inhibited-notification": " ",
-            "inhibited-none": " ",
+            "notification": "",
+            "none": "󰂛",
+            "dnd-notification": "",
+            "dnd-none": "",
+            "inhibited-notification": "",
+            "inhibited-none": "",
         },
         "tooltip": true,
         "on-click": "swaync-client -t -sw",
