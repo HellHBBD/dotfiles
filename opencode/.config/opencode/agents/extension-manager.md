@@ -2,7 +2,7 @@
 description: Audit and manage third-party OpenCode skills, commands, and plugins
 mode: subagent
 hidden: true
-model: openai/gpt-6.1-sol
+model: openai/gpt-6.2-sol
 options:
     reasoningEffort: medium
 permission:
