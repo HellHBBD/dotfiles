@@ -220,6 +220,9 @@ def parser():
         action="store_true",
         help="display detected and final limits; run no command",
     )
+    result.add_argument(
+        "--unit", help="optional transient service name (for explicit cancellation)"
+    )
     return result
 
 
@@ -332,6 +335,10 @@ def main(argv=None):
     separator = arguments.index("--") if "--" in arguments else len(arguments)
     supplied = arguments[:separator]
     options = cli.parse_args(supplied)
+    if options.unit and not re.fullmatch(
+        r"[a-zA-Z0-9_-]{1,100}\.service", options.unit
+    ):
+        cli.error("--unit requires a simple .service name")
     command = arguments[separator + 1 :]
     if options.show_limits:
         if separator < len(arguments):
@@ -354,7 +361,10 @@ def main(argv=None):
             return 0
         if not shutil.which("systemd-run"):
             raise ValueError("systemd-run is required")
-        os.execvp("systemd-run", command_argv(limits, environment, command))
+        invocation = command_argv(limits, environment, command)
+        if options.unit:
+            invocation.insert(1, "--unit=" + options.unit)
+        os.execvp("systemd-run", invocation)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         cli.error(str(error))
 
