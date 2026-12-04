@@ -3,11 +3,12 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' \
-        'Usage: update-mirror.sh [--dry-run] [--timeout SECONDS]' \
-        'Rate the 10 latest HTTPS mirrors synced within 12 hours, sequentially.' \
-        'Install up to 5 mirrors with successful speed tests; leave the current list on validation failure.' \
-        'Only installation requires sudo. No backup or lock file is created.' \
-        'Default generation timeout: 120 seconds. --dry-run prints the candidate without installing it.'
+        'Usage: update-mirror.sh [--rate] [--dry-run] [--timeout SECONDS]' \
+        'Default: rank recent Asian HTTPS mirrors by official score, Taiwan first.' \
+        '--rate: test up to 10 candidates sequentially; keep only successful tests, fastest first.' \
+        '--dry-run: print the candidate without sudo, backups, or installation.' \
+        'Install 2 to 8 mirrors atomically, with a backup of the previous list.' \
+        'Default generation timeout: 60s (score), 360s (rate).'
 }
 
 fail() {
@@ -15,10 +16,15 @@ fail() {
     exit 2
 }
 
-time_limit=120
+mode=score
+time_limit=
 dry_run=0
 while (($#)); do
     case "$1" in
+    --rate)
+        mode=rate
+        shift
+        ;;
     --dry-run)
         dry_run=1
         shift
@@ -35,6 +41,9 @@ while (($#)); do
     *) fail "unknown argument: $1" ;;
     esac
 done
+if [[ -z "$time_limit" ]]; then
+    if [[ "$mode" == rate ]]; then time_limit=360; else time_limit=60; fi
+fi
 
 ((EUID != 0)) || fail 'run as a regular user; elevation is requested only for installation'
 for dependency in guard-run timeout /usr/bin/python3 mktemp; do
@@ -50,11 +59,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# Reflector's CLI keeps zero-rate mirrors after failed tests. Use its installed
-# Python API to exclude failures before formatting the list, without root.
+# Generate without root. Use Reflector's API to preserve country metadata
+# and exclude unsuccessful measurements in optional rate mode.
 guard-run --jobs 1 --cpu-quota 100% --memory-high 256M --memory-max 512M -- \
     timeout --signal=TERM --kill-after=10s "${time_limit}s" \
-    /usr/bin/python3 -I - "$candidate" <<'PY'
+    /usr/bin/python3 -I - "$candidate" "$mode" <<'PY'
 import logging
 import math
 from pathlib import Path
@@ -67,40 +76,81 @@ except ImportError:
     sys.exit("update-mirror.sh: install reflector for this system Python first")
 
 logging.basicConfig(level=logging.WARNING)
-arguments = ["--age", "12", "--latest", "10", "--protocol", "https",
-             "--connection-timeout", "5", "--download-timeout", "5"]
+mode = sys.argv[2]
+arguments = [
+    "--country", "Taiwan,Japan,South Korea,Singapore",
+    "--protocol", "https", "--age", "12", "--completion-percent", "100",
+    "--latest", "20", "--connection-timeout", "10", "--download-timeout", "20",
+    "--sort", "score",
+]
+
+
+def is_taiwan(mirror):
+    return str(mirror.get("country_code", "")).upper() == "TW" or mirror.get("country") == "Taiwan"
+
+
+def valid_url(url):
+    if not isinstance(url, str) or not url.endswith("/") or "$" in url:
+        return False
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
+    parsed = urlsplit(url)
+    return (parsed.scheme == "https" and bool(parsed.hostname)
+            and parsed.username is None and parsed.password is None
+            and not parsed.query and not parsed.fragment)
+
+
+def select_with_fallback(items, limit):
+    # Keep Taiwan first in score order, while reserving up to two places
+    # for other countries when suitable alternatives exist.
+    local = [m for m in items if is_taiwan(m)]
+    foreign = [m for m in items if not is_taiwan(m)]
+    local_count = min(len(local), limit - min(2, len(foreign)))
+    return local[:local_count] + foreign[:limit - local_count]
+
 
 try:
     options = Reflector.parse_args(arguments)
     status, candidates = Reflector.process_options(options)
-    candidates = list(candidates)
-    if not candidates:
-        sys.exit("update-mirror.sh: no matching mirrors; current mirrorlist preserved")
-    rates = Reflector.rate(candidates, n_threads=0, connection_timeout=5, download_timeout=5)
     usable = []
     seen = set()
-    for mirror in sorted(candidates, key=lambda item: rates.get(item["url"], 0), reverse=True):
+    for mirror in candidates:
         url = mirror["url"]
-        rate = rates.get(url, 0)
-        parsed = urlsplit(url)
-        if not math.isfinite(rate) or rate <= 0 or url in seen:
+        score = mirror.get("score")
+        if (not isinstance(score, (int, float)) or not math.isfinite(score)
+                or score < 0 or not valid_url(url) or url in seen):
             continue
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-                or parsed.password is not None or parsed.query or parsed.fragment
-                or "$" in url or not url.endswith("/")
-                or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in url)):
-            continue
-        usable.append(mirror)
         seen.add(url)
-    usable = usable[:5]
-    if not usable:
-        sys.exit("update-mirror.sh: no mirrors passed speed tests; current mirrorlist preserved")
+        usable.append(mirror)
+    usable.sort(key=lambda m: m["score"])
+    total = len(usable)
+    if mode == "rate":
+        pool = select_with_fallback(usable, 10)
+        if pool:
+            rates = Reflector.rate(pool, n_threads=0, connection_timeout=10, download_timeout=20)
+            usable = [m for m in pool if math.isfinite(rates.get(m["url"], 0))
+                      and rates.get(m["url"], 0) > 0]
+            usable.sort(key=lambda m: rates[m["url"]], reverse=True)
+        else:
+            usable = []
+        tested = len(pool)
+        passed = len(usable)
+        usable = usable[:8]
+        summary = f"Rate: {passed}/{tested} candidates passed speed tests"
+    else:
+        usable = select_with_fallback(usable, 8)
+        summary = f"Score: {total} eligible candidates (no local speed test)"
+    if len(usable) < 2:
+        sys.exit("update-mirror.sh: fewer than two usable mirrors; current mirrorlist preserved")
+    # Reflector's header describes the filtering step; add our final policy.
     output = status.get_mirrorlist(usable, cmd=arguments)
     if not output:
         sys.exit("update-mirror.sh: empty candidate; current mirrorlist preserved")
-    output = "# update-mirror.sh: only successful HTTPS speed tests, fastest first.\n" + output
+    policy = ("successful speed tests, fastest first" if mode == "rate"
+              else "official score, Taiwan first, regional fallbacks")
+    output = f"# update-mirror.sh: {policy}.\n" + output
     Path(sys.argv[1]).write_text(output, encoding="utf-8")
-    print(f"Validated {len(usable)} of {len(candidates)} candidate mirrors.", file=sys.stderr)
+    print(f"{summary}; selected {len(usable)} HTTPS mirrors.", file=sys.stderr)
 except KeyboardInterrupt:
     sys.exit(130)
 except (OSError, ValueError, KeyError, TypeError, AttributeError, Reflector.MirrorStatusError) as error:
@@ -112,10 +162,11 @@ if ((dry_run)); then
     exit 0
 fi
 
-# The user runs this script manually. The privileged phase uses only the
-# standard library and revalidates a bounded snapshot before touching /etc.
-# The staging file is on the destination filesystem for an atomic replacement.
-sudo /usr/bin/python3 -I - "$candidate" <<'PY'
+# Open candidate as the invoking user, not root. The privileged code reads
+# only a bounded snapshot from stdin, validates it, and atomically installs it.
+sudo /usr/bin/python3 -I -c "$(
+    cat <<'PY'
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -125,55 +176,80 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
+
 target = Path("/etc/pacman.d/mirrorlist")
 staging = None
+backup_partial = None
+backup = None
 
 
 def terminate(signum, _frame):
     sys.exit(128 + signum)
 
 
+def write_snapshot(data, prefix, metadata):
+    fd, name = tempfile.mkstemp(prefix=prefix, dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            if metadata is not None:
+                os.fchown(out.fileno(), metadata.st_uid, metadata.st_gid)
+            os.fchmod(out.fileno(), stat.S_IMODE(metadata.st_mode) if metadata else 0o644)
+            os.fsync(out.fileno())
+        return name
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
 signal.signal(signal.SIGTERM, terminate)
 signal.signal(signal.SIGHUP, terminate)
 try:
-    descriptor = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as source:
-        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            raise ValueError("candidate must be a regular file")
-        data = source.read(262145)
+    data = sys.stdin.buffer.read(262145)
     if not data or len(data) > 262144:
         raise ValueError("candidate is empty or too large")
     servers = set()
     for line in data.decode("utf-8").splitlines():
-        if any(ord(character) < 32 or ord(character) == 127 for character in line):
+        if any(ord(c) < 32 or ord(c) == 127 for c in line):
             raise ValueError("candidate contains control characters")
         if not line or line.startswith("#"):
             continue
         if not re.fullmatch(r"Server = https://[^\s]+/\$repo/os/\$arch", line):
             raise ValueError("unexpected mirrorlist directive")
         url = line.removeprefix("Server = ")
-        parsed = urlsplit(url)
+        base = url.removesuffix("$repo/os/$arch")
+        parsed = urlsplit(base)
         if (not parsed.hostname or parsed.username is not None or parsed.password is not None
-                or "$" in parsed.netloc or parsed.query or parsed.fragment or url in servers):
+                or "$" in base or parsed.query or parsed.fragment or url in servers):
             raise ValueError("invalid or duplicate mirror URL")
         servers.add(url)
-    if not 1 <= len(servers) <= 5:
-        raise ValueError("expected 1 to 5 validated HTTPS mirrors")
+    if not 2 <= len(servers) <= 8:
+        raise ValueError("expected 2 to 8 validated HTTPS mirrors")
 
     try:
-        existing = target.lstat()
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         existing = None
-    if existing is not None and not stat.S_ISREG(existing.st_mode):
-        raise ValueError("destination must be a regular file, not a symlink")
-    descriptor, staging = tempfile.mkstemp(prefix=".mirrorlist-", dir=target.parent)
-    with os.fdopen(descriptor, "wb") as destination:
-        destination.write(data)
-        destination.flush()
-        if existing is not None:
-            os.fchown(destination.fileno(), existing.st_uid, existing.st_gid)
-        os.fchmod(destination.fileno(), stat.S_IMODE(existing.st_mode) if existing else 0o644)
-        os.fsync(destination.fileno())
+    else:
+        with os.fdopen(fd, "rb") as source:
+            existing = os.fstat(source.fileno())
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError("destination must be a regular file, not a symlink")
+            old_data = source.read(1048577)
+        if len(old_data) > 1048576:
+            raise ValueError("existing mirrorlist is unexpectedly large")
+        if old_data == data:
+            print(f"Unchanged: {target}")
+            sys.exit(0)
+
+    staging = write_snapshot(data, ".mirrorlist-", existing)
+    if existing is not None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_partial = write_snapshot(old_data, f"mirrorlist.bak-{stamp}-", existing)
+        backup = backup_partial
+        backup_partial = None
+        print(f"Backup: {backup}", flush=True)
     os.replace(staging, target)
     staging = None
     print(f"Updated {target} with {len(servers)} HTTPS mirrors.")
@@ -182,6 +258,8 @@ except KeyboardInterrupt:
 except (OSError, UnicodeError, ValueError) as error:
     sys.exit(f"update-mirror.sh: installation failed: {error}")
 finally:
-    if staging is not None:
-        Path(staging).unlink(missing_ok=True)
+    for name in (staging, backup_partial):
+        if name is not None:
+            Path(name).unlink(missing_ok=True)
 PY
+)" <"$candidate"
