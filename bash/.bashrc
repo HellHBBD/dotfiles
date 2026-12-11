@@ -15,9 +15,28 @@ alias weather='curl wttr.in?lang=zh-tw'
 alias clsmem='sudo sh -c "sync; echo 3 > /proc/sys/vm/drop_caches"'
 
 alias pacman='sudo pacman --color always'
+unalias clean 2>/dev/null
+
 if command -v yay >/dev/null 2>&1; then
     alias yay='yay --color always --sudoloop'
-    alias clean='yay -Scc'
+
+    clean() {
+        local yay_cache="${XDG_CACHE_HOME:-$HOME/.cache}/yay"
+        local cache_dir
+
+        printf '\n=== Pacman Package Cache ===\n'
+        sudo paccache -rk3 || return 1
+
+        printf '\n=== Yay AUR Package Cache ===\n'
+        if [[ -d "$yay_cache" ]]; then
+            for cache_dir in "$yay_cache"/*; do
+                [[ -d "$cache_dir" && ! -L "$cache_dir" ]] || continue
+                paccache -rk3 -c "$cache_dir" || return 1
+            done
+        else
+            printf 'Yay cache directory not found. Skipping.\n'
+        fi
+    }
 
     update() {
         if [[ $# -eq 0 ]]; then
