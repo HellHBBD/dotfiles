@@ -63,28 +63,82 @@ test("terminal spaces require explicit encoding and never rewrite tool arguments
     await expect(call(`${header}\n${keep}\nREPLACE ${sha} ${other} ${path}`)).rejects.toThrow("permission reached");
 });
 
-test("native plan authorization is scoped to the current genuine user message", async () => {
-    const approval = `Dotfiles /tmp decisions: clean apply\r\n PLAN ${sha} \t\r\nPLAN ${sha}\r\nWORKFLOWS STOPPED\r\n`;
-    const invoke = (text: string, operation: "CLEAN_SOURCE" | "ARCHIVE", previous?: string) => {
-        const ctx = {
-            sessionID: "plan", worktree: "/tmp/opencode", abort: new AbortController().signal,
-            ask: async () => { throw new Error("permission reached"); },
-            messages: [...(previous ? [previous] : []), text].map((message, index) => ({
-                info: { id: String(index), sessionID: "plan", role: "user", time: { created: index } },
-                parts: [{ type: "text", sessionID: "plan", text: message }],
-            })),
-        } as unknown as Parameters<typeof sessionTmp.execute>[1];
-        return sessionTmp.execute({ action: "apply", selections: [{ path, operation }] }, ctx);
-    };
-    expect(await invoke("Dotfiles /tmp request: clean apply", "CLEAN_SOURCE")).toContain("No exact plan approval");
-    expect(await invoke("Dotfiles /tmp request: backup", "ARCHIVE")).toContain("No exact plan approval");
-    expect(await invoke("Do it", "CLEAN_SOURCE", approval)).toContain("not authorized");
-    expect(await invoke(`${approval}unrelated`, "CLEAN_SOURCE")).toContain("Malformed");
-    expect(await invoke(`${approval}PLAN ${other}`, "CLEAN_SOURCE")).toContain("Malformed");
-    expect(await invoke(`Dotfiles /tmp decisions: backup\nPLAN ${sha}`, "CLEAN_SOURCE")).toContain("Invalid");
-    expect(await invoke(approval, "ARCHIVE")).toContain("Invalid");
-    await expect(invoke(approval, "CLEAN_SOURCE")).rejects.toThrow("permission reached");
-    await expect(invoke(`Dotfiles /tmp decisions: backup\nPLAN ${sha}`, "ARCHIVE")).rejects.toThrow("permission reached");
+const backupHeader = "Dotfiles /tmp decisions: backup";
+const backupApproval = `${backupHeader}\nPLAN ${sha}`;
+const cleanApproval = `Dotfiles /tmp decisions: clean apply\r\n PLAN ${sha} \t\r\nPLAN ${sha}\r\nWORKFLOWS STOPPED\r\n`;
+const textPart = (text: string) => ({ type: "text", sessionID: "plan", text });
+type TestPart = ReturnType<typeof textPart> & { synthetic?: boolean; ignored?: boolean };
+const message = (parts: TestPart[], created: number, role = "user", sessionID = "plan") => ({
+    info: { id: String(created), time: { created }, role, sessionID }, parts,
+});
+
+function apply(parts: string | TestPart[], operation: "CLEAN_SOURCE" | "ARCHIVE" | "REACTIVATE" = "ARCHIVE",
+    others: ReturnType<typeof message>[] = []) {
+    const ctx = {
+        sessionID: "plan", worktree: "/tmp/opencode", abort: new AbortController().signal,
+        ask: async () => { throw new Error("permission reached"); },
+        messages: [message(typeof parts === "string" ? [textPart(parts)] : parts, 1), ...others],
+    } as unknown as Parameters<typeof sessionTmp.execute>[1];
+    return sessionTmp.execute({ action: "apply", selections: [{ path, operation }] }, ctx);
+}
+
+test("plan approval normalizes complete records across genuine text parts", async () => {
+    for (const text of [backupApproval, `\r\n\t${backupHeader} \r\n\r\n\tPLAN\t${sha}\t\r\n`,
+        `${backupApproval}\n PLAN\t${sha} \nPLAN ${sha}`]) {
+        await expect(apply(text)).rejects.toThrow("permission reached");
+    }
+    await expect(apply([
+        textPart(""), textPart(` \r\n${backupHeader}`),
+        { ...textPart("<system-reminder>mode switch</system-reminder>"), synthetic: true },
+        { ...textPart(`PLAN ${other}`), ignored: true }, textPart(" \r\n\t"), textPart(`\tPLAN ${sha}`),
+    ])).rejects.toThrow("permission reached");
+    await expect(apply(cleanApproval, "CLEAN_SOURCE")).rejects.toThrow("permission reached");
+});
+
+test("plan approval reports malformed records without repairing the reproduced 58-character digest", async () => {
+    for (const id of [sha.slice(0, 58), sha + "a", sha.toUpperCase(), "z" + sha.slice(1), `${sha}\u00a0`]) {
+        expect(await apply(`${backupHeader}\nPLAN ${id}`)).toContain("APPROVAL_INVALID_PLAN_FORMAT");
+    }
+    expect(await apply(`${backupApproval}\nPLAN ${sha.slice(0, 58)}`)).toContain("APPROVAL_INVALID_PLAN_FORMAT");
+    expect(await apply([textPart(`${backupHeader}\nPLAN ${sha.slice(0, 58)}`), textPart(sha.slice(58))]))
+        .toContain("APPROVAL_INVALID_PLAN_FORMAT");
+    expect(await apply(`${backupApproval}\nPLAN ${other}`)).toContain("APPROVAL_MULTIPLE_DISTINCT_PLANS");
+    expect(await apply([textPart(backupApproval), textPart("unrelated")])).toContain("APPROVAL_UNEXPECTED_RECORD");
+    expect(await apply(`${backupApproval}\nWORKFLOWS STOPPED`)).toContain("APPROVAL_UNEXPECTED_RECORD");
+    expect(await apply([textPart(backupApproval), { ...textPart(""), type: "file" }])).toContain("APPROVAL_UNEXPECTED_PART");
+    expect(await apply(backupHeader)).toContain("APPROVAL_PLAN_MISSING");
+    expect(await apply(`${backupHeader.replace("backup", "clean")}\nPLAN ${sha}`)).toContain("APPROVAL_HEADER_MISMATCH");
+    expect(await apply(backupApproval, "REACTIVATE")).toContain("APPROVAL_HEADER_MISMATCH");
+    expect(await apply(cleanApproval)).toContain("APPROVAL_HEADER_MISMATCH");
+});
+
+test("native plan authorization is scoped to the current genuine user message and session", async () => {
+    expect(await apply("Dotfiles /tmp request: clean apply", "CLEAN_SOURCE")).toContain("No exact plan approval");
+    expect(await apply("Dotfiles /tmp request: backup")).toContain("No exact plan approval");
+    expect(await apply("Do it", "ARCHIVE", [message([textPart(backupApproval)], 0)])).toContain("APPROVAL_HEADER_MISSING");
+    for (const role of ["assistant", "tool"]) {
+        expect(await apply("Do it", "ARCHIVE", [message([textPart(backupApproval)], 2, role)]))
+            .toContain("APPROVAL_HEADER_MISSING");
+    }
+    expect(await apply("Do it", "ARCHIVE", [message([textPart(backupApproval)], 2, "user", "other")]))
+        .toContain("APPROVAL_HEADER_MISSING");
+    expect(await apply(backupApproval, "ARCHIVE", [message([{ ...textPart("continue"), synthetic: true }], 2)]))
+        .toContain("APPROVAL_HEADER_MISSING");
+    expect(await apply([textPart(backupHeader), { ...textPart(`PLAN ${sha}`), synthetic: true }]))
+        .toContain("APPROVAL_PLAN_MISSING");
+    expect(await apply([textPart(backupHeader), { ...textPart(`PLAN ${sha}`), ignored: true }]))
+        .toContain("APPROVAL_PLAN_MISSING");
+    expect(await apply([textPart(backupApproval), { ...textPart(`PLAN ${other}`), sessionID: "other" }]))
+        .toContain("APPROVAL_UNEXPECTED_PART");
+});
+
+test("restore decisions require exact REPLACE and preserve the save decision protocol", async () => {
+    const heading = "Dotfiles /tmp decisions: restore";
+    const opts = { action: "restore" as const };
+    expect(await call(`${heading}\nKEEP ${sha} ${path}`, opts)).toContain("Malformed");
+    expect(await call(`${heading}\nSKIP ${path}`, opts)).toContain("Skipped by the user");
+    expect(await call(`${heading}\nREPLACE ${sha} ${other} ${path}x`, opts)).toContain("exact path");
+    await expect(call(`${heading}\nREPLACE ${sha} ${other} ${path}`, opts)).rejects.toThrow("permission reached");
 });
 
 test("isolated native workflow: ambiguity, save, repeated decision, stale bytes and filesystem errors", async () => {

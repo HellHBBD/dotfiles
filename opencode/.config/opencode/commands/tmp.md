@@ -84,8 +84,12 @@ protected even when the user approves a replacement.
   provenance intact. Explicitly highlight any changed revision and its new hash
   before proposing reactivation. No archive or unrecoverable-data deletion is available.
 - Show the **exact** task label, path/operation mapping, SHA-256, recovery paths,
-  plan ID and consequences. Report `/tmp` allocated bytes and active persistent
-  bytes reclaimed separately; for net persistent reclamation count removal of
+  plan ID and consequences. Copy the `approval_text` from the `plan` tool output
+  verbatim into a plain-text block. Verify the displayed PLAN record contains
+  exactly 64 lowercase hex characters and matches the tool's `plan_id` character
+  for character. Tell the user they can copy from the tool output directly.
+  Never reconstruct, shorten, or guess the digest. Report `/tmp` allocated bytes
+  and active persistent bytes reclaimed separately; for net persistent reclamation count removal of
   active bytes only, and subtract additional archive allocation if comparing across
   an archive-then-clean workflow. A new archive itself consumes space.
 - `/tmp clean apply` alone is read-only. A separate genuine user message must

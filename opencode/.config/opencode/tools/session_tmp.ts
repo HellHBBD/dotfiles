@@ -25,16 +25,53 @@ type Decision = { keep?: string; skip?: boolean; replace?: [string, string]; pad
 
 type Request = { mode: Mode; decisions?: Map<string, Decision>; approval?: string; confirmedIdle?: boolean } | { error: string };
 
+const decisionHeader = "Dotfiles /tmp decisions:";
+const trimApprovalLine = (line: string) => line.replace(/^[ \t\v\f\r]+|[ \t\v\f\r]+$/g, "");
+const planHeader = /^Dotfiles \/tmp decisions:[ \t]*(backup|clean[ \t]+apply)$/;
+const hidden = (part: Part) => part.synthetic === true || part.ignored === true;
+
+function planApproval(parts: Part[], sessionID: string, mode: "backup" | "clean", records: string[]): Request {
+    if (parts.some((p) => p.sessionID !== sessionID || (!hidden(p) && (p.type !== "text" || typeof p.text !== "string")))) {
+        return { error: "APPROVAL_UNEXPECTED_PART: send the plan approval as plain text without attachments." };
+    }
+    const plans = new Set<string>();
+    let confirmedIdle = false;
+    for (const record of records) {
+        if (record === "WORKFLOWS STOPPED" && mode === "clean") {
+            confirmedIdle = true;
+        } else if (/^PLAN(?:[ \t]|$)/.test(record)) {
+            const digest = /^PLAN[ \t]+([a-f0-9]{64})$/.exec(record)?.[1];
+            if (!digest) {
+                return { error: "APPROVAL_INVALID_PLAN_FORMAT: PLAN must contain exactly 64 lowercase hexadecimal characters. Copy the full digest from the plan tool output." };
+            }
+            plans.add(digest);
+        } else {
+            return { error: "APPROVAL_UNEXPECTED_RECORD: send only the operation header, PLAN, and (for cleanup if required) WORKFLOWS STOPPED." };
+        }
+    }
+    if (!plans.size) return { error: "APPROVAL_PLAN_MISSING: include the exact PLAN digest." };
+    if (plans.size > 1) return { error: "APPROVAL_MULTIPLE_DISTINCT_PLANS: approve only one plan digest per message." };
+    return { mode, approval: [...plans][0], confirmedIdle };
+}
+
 function currentRequest(ctx: ToolContext): Request | undefined {
-    // 1.19.5 passes the native transcript through, although the legacy SDK type omits it.
+    // OpenCode 1.19.5/1.19.6 pass the native transcript through; the legacy SDK type omits it.
     const history = (ctx as ToolContext & { messages?: Message[] }).messages;
     if (!Array.isArray(history)) return;
     const user = history.filter((m) => m.info.sessionID === ctx.sessionID && m.info.role === "user")
         .reduce<Message | undefined>((latest, m) =>
             !latest || m.info.time.created > latest.info.time.created ||
             (m.info.time.created === latest.info.time.created && m.info.id > latest.info.id) ? m : latest, undefined);
-    const parts = user?.parts.filter((p) => p.type === "text" && p.sessionID === ctx.sessionID && !p.synthetic && !p.ignored);
-    const text = parts?.[0]?.text;
+    if (!user) return;
+    const parts = user.parts.filter((p) => p.type === "text" && p.sessionID === ctx.sessionID && !hidden(p));
+    // Part boundaries are record boundaries, never continuations of a header or digest.
+    // Do not change the slash expansion or the path-bound save/restore grammar.
+    const [first, ...records] = parts.flatMap((p) => (typeof p.text === "string" ? p.text : "")
+        .split(/\r?\n/).map(trimApprovalLine).filter(Boolean));
+    const apply = planHeader.exec(first ?? "");
+    if (apply) return planApproval(user.parts, ctx.sessionID, apply[1] === "backup" ? "backup" : "clean", records);
+
+    const text = parts[0]?.text;
     if (!text) return;
     const lines = text.split(/\r?\n/);
     const slash = /^Dotfiles \/tmp request:[ \t]*(status|save|restore|backup|clean(?:[ \t]+apply)?)?[ \t]*$/.exec(lines[0]);
@@ -43,20 +80,12 @@ function currentRequest(ctx: ToolContext): Request | undefined {
     const header = lines.findIndex((line) => /[^ \t]/.test(line));
     if (header < 0) return;
     const head = lines[header].replace(/^[ \t]+/, "");
-    if (!head.startsWith("Dotfiles /tmp decisions:")) return;
-    const apply = /^Dotfiles \/tmp decisions:[ \t]*(backup|clean[ \t]+apply)[ \t]*$/.exec(head);
-    if (apply) {
-        const mode = apply[1] === "backup" ? "backup" : "clean";
-        const records = [...new Set(lines.slice(header + 1).map((line) => line.replace(/^[ \t]+|[ \t]+$/g, "")).filter(Boolean))];
-        const plans = records.filter((line) => /^PLAN[ \t]+[a-f0-9]{64}$/.test(line));
-        const idle = mode === "clean" && records.includes("WORKFLOWS STOPPED");
-        if (parts?.slice(1).some((p) => p.text?.trim()) || plans.length !== 1 || records.length !== (idle ? 2 : 1)) {
-            return { error: "Malformed /tmp plan approval: supply one exact PLAN digest and only the source-quiescence confirmation if requested." };
-        }
-        return { mode, approval: plans[0].split(/[ \t]+/)[1], confirmedIdle: idle };
-    }
+    if (!head.startsWith(decisionHeader)) return;
     const followup = /^Dotfiles \/tmp decisions:[ \t]*(save|restore)[ \t]*$/.exec(head);
-    if (!followup || parts?.slice(1).some((p) => p.text?.trim())) {
+    if (!followup) {
+        return { error: "APPROVAL_HEADER_MISMATCH: use the exact backup, clean apply, save, or restore decision header for the intended operation." };
+    }
+    if (parts.slice(1).some((p) => p.text?.trim())) {
         return { error: "Malformed /tmp approval: expected one text block headed by 'Dotfiles /tmp decisions: save' or 'restore'." };
     }
     const mode = followup[1] as Mode;
@@ -151,6 +180,9 @@ export default tool({
     async execute({ action, path, sha256, offset = 0, revision, keywords, directory, classification, task, selections }, ctx) {
         const request = currentRequest(ctx);
         if (request && "error" in request) return request.error;
+        if (action === "apply" && !request) {
+            return "APPROVAL_HEADER_MISSING: the current user message must start with the exact backup or clean apply decision header.";
+        }
         const planning = action === "audit" || action === "plan" || action === "apply";
         if (!request || !(action === "inventory" || (["discover", "inspect"].includes(action) && request.mode !== "restore") ||
             action === request.mode || (planning && (request.mode === "backup" || request.mode === "clean" ||
@@ -161,9 +193,12 @@ export default tool({
         const scope = directory ?? "/tmp";
         if (action === "discover" && scope !== "/tmp" && !safe(scope)) return "Invalid exact /tmp directory.";
         if (!["discover", "inventory", "plan", "apply"].includes(action) && !safe(path)) return "Invalid exact /tmp path.";
-        if ((action === "plan" || action === "apply") && (!selections?.length || selections.some((s) => !safe(s.path) ||
-            (request.mode === "backup") !== (s.operation === "ARCHIVE")) || new Set(selections.map((s) => s.path)).size !== selections.length)) {
+        if ((action === "plan" || action === "apply") && (!selections?.length || selections.some((s) => !safe(s.path)) ||
+            new Set(selections.map((s) => s.path)).size !== selections.length)) {
             return "Invalid or duplicate exact paths/operations for this plan.";
+        }
+        if ((action === "plan" || action === "apply") && selections?.some((s) => (request.mode === "backup") !== (s.operation === "ARCHIVE"))) {
+            return "APPROVAL_HEADER_MISMATCH: backup only authorizes ARCHIVE; use clean apply for cleanup or lifecycle approvals.";
         }
         if (action === "save" && (!hash.test(sha256 ?? "") || !classification)) return "Supply the reviewed SHA-256 and classification.";
 
@@ -211,14 +246,28 @@ export default tool({
                 for (const name of archives) await access(ctx, "read", join(backup, name, candidate.slice(5)));
             }
             const base = { action, mode: request.mode, path, task, selections, legacy, archives };
-            if (action !== "apply") return run(base, ctx.abort);
+            if (action !== "apply") {
+                const output = await run(base, ctx.abort);
+                if (action !== "plan") return output;
+                // Put the backend-generated copy text before the potentially long rows.
+                try {
+                    const plan = JSON.parse(output);
+                    if (typeof plan?.plan_id === "string" && hash.test(plan.plan_id)) {
+                        const operation = request.mode === "backup" ? "backup" : "clean apply";
+                        return JSON.stringify({ approval_text: `${decisionHeader} ${operation}\nPLAN ${plan.plan_id}`, ...plan });
+                    }
+                } catch { /* Return the original helper error. */ }
+                return output;
+            }
             const preview = await run({ ...base, action: "plan" }, ctx.abort);
             let verified: { plan_id?: string; requires_quiet_confirmation?: boolean;
                 rows?: { path: string; operation: string; recovery_archive?: string }[] };
             try { verified = JSON.parse(preview); } catch { return preview; }
             if (!verified.plan_id) return preview;
-            if (verified.plan_id !== request.approval) return "Stale or mismatched /tmp plan approval; no changes made.";
-            if (verified.requires_quiet_confirmation && !request.confirmedIdle) return "Source cleanup requires WORKFLOWS STOPPED in the exact approval.";
+            if (verified.plan_id !== request.approval) return "APPROVAL_PLAN_MISMATCH: stale or mismatched /tmp plan; no changes made. Review a fresh plan.";
+            if (verified.requires_quiet_confirmation && !request.confirmedIdle) {
+                return "APPROVAL_REQUIRED_CONFIRMATION_MISSING: source cleanup requires WORKFLOWS STOPPED in the exact approval.";
+            }
             const archive = request.mode === "backup" ? `backup-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}` : undefined;
             if (archive && verified.rows?.some((row) => !row.recovery_archive)) await access(ctx, "edit", join(backup, archive));
             for (const item of selections!) {
