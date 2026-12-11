@@ -278,6 +278,24 @@ tmux: scripts
     sudo pacman -S --needed tmux stow
     just stow tmux
 
+# Link the optional Rex configuration and initializer as individual files
+rex:
+    stow \
+        --dir "{{ repo }}" \
+        --target "{{ home }}" \
+        --restow \
+        --no-folding \
+        rex
+
+# Remove the Rex package's managed links
+rex-unstow:
+    stow \
+        --dir "{{ repo }}" \
+        --target "{{ home }}" \
+        --delete \
+        --no-folding \
+        rex
+
 # 透過 `yay` 安裝 Herdr 並套用設定
 herdr:
     @command -v yay >/dev/null || { \

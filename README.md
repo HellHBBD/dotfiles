@@ -128,8 +128,12 @@ just steam
 just systemd-oomd
 just boot-compatibility
 just opencode
+just rex
 just --list
 ```
+
+Rex is optional. See the [Rex setup guide](docs/rex.md) for dependencies and
+how to back up an existing configuration before linking it.
 
 `boot-compatibility` 僅適用於 x86_64 UEFI、GRUB 與 ESP 掛載在 `/boot` 的系統。
 
