@@ -36,6 +36,8 @@ require('lazy').setup({
 
 	{ 'ThePrimeagen/vim-be-good', cmd = 'VimBeGood' },
 	{ 'chomosuke/typst-preview.nvim', ft = 'typst', version = '1.*', opts = {} },
+
+	{ import = 'plugins.scala' },
 })
 
 -- require('plugins.rose-pine')
