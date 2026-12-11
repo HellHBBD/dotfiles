@@ -103,7 +103,8 @@
         "exec": "bash ~/.config/hypr/scripts/waybar-mpris.sh",
         "interval": 2,
         "format": "{text}",
-        "escape": true,
+        // Waybar escapes both fields together; the script escapes metadata before adding markup.
+        "escape": false,
         "max-length": 60,
         "on-click": "bash ~/.config/hypr/scripts/waybar-mpris.sh play-pause",
         "on-click-right": "bash ~/.config/hypr/scripts/waybar-mpris.sh previous",

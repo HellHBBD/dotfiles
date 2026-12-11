@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 set -u
 
-format_duration() {
-    local seconds=${1%.*}
-    [[ $seconds =~ ^[0-9]+$ ]] || seconds=0
-    printf '%d:%02d' "$((seconds / 60))" "$((seconds % 60))"
-}
-
 active_player() {
     local player
     local first_player=""
@@ -48,29 +42,6 @@ if (($# > 0)); then
 fi
 
 status=$(playerctl --player="$player" status 2>/dev/null || true)
-artist=$(playerctl --player="$player" metadata artist 2>/dev/null || true)
-title=$(playerctl --player="$player" metadata title 2>/dev/null || true)
-position=$(playerctl --player="$player" position 2>/dev/null || true)
-length_us=$(playerctl --player="$player" metadata mpris:length 2>/dev/null || true)
-
-[[ -n $title ]] || title="Unknown title"
-[[ $length_us =~ ^[0-9]+$ ]] || length_us=0
-length=$((length_us / 1000000))
-position_seconds=${position%.*}
-[[ $position_seconds =~ ^[0-9]+$ ]] || position_seconds=0
-
-if ((length > 0)); then
-    progress=$((position_seconds * 10 / length))
-    ((progress > 10)) && progress=10
-else
-    progress=0
-fi
-
-filled=$(printf '%*s' "$progress" '')
-empty=$(printf '%*s' "$((10 - progress))" '')
-filled=${filled// /█}
-empty=${empty// /░}
-
 case $status in
 Playing)
     icon="󰏤"
@@ -86,7 +57,75 @@ Paused)
     ;;
 esac
 
-text="$icon $artist${artist:+ - }$title"
-tooltip="$artist${artist:+ - }$title\n$player: ${status:-Unknown}\n$filled$empty $(format_duration "$position_seconds") / $(format_duration "$length")"
-jq -cn --arg text "$text" --arg class "$class" --arg tooltip "$tooltip" \
-    '{text: $text, class: $class, tooltip: $tooltip}'
+if [[ -z $status ]]; then
+    printf '%s\n' '{"text":"󰝛 No media","class":"idle","tooltip":"Player unavailable"}'
+    exit 0
+fi
+
+# Fetch the track fields together. Unit separators keep embedded newlines intact;
+# reject ambiguous frames. Query position separately to distinguish missing from zero.
+metadata=$(playerctl --player="$player" metadata \
+    --format $'{{title}}\x1f{{artist}}\x1f{{album}}\x1f{{mpris:length}}' 2>/dev/null || true)
+position=
+if [[ $status == Playing || $status == Paused ]]; then
+    position=$(playerctl --player="$player" position 2>/dev/null || true)
+fi
+
+jq -cn --arg icon "$icon" --arg class "$class" --arg player "$player" \
+    --arg status "$status" --arg metadata "$metadata" --arg position "$position" '
+    def clean: gsub("[[:space:][:cntrl:]\u202a-\u202e\u2066-\u2069]+"; " ") | sub("^ +"; "") | sub(" +$"; "");
+    def escape: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+    def shorten($max): if length > $max then .[:($max - 1)] + "…" else . end;
+    def player_label:
+        split(".")[0]
+        | if . == "spotify" then "Spotify"
+          elif . == "vlc" then "VLC"
+          elif . == "mpv" then "mpv"
+          else ascii_upcase[:1] + .[1:] end;
+    def span($attrs): "<span \($attrs)>\(.)</span>";
+    def two: tostring | if length < 2 then "0" + . else . end;
+    def time_label:
+        floor as $s | ($s / 60 | floor | two) + ":" + ($s % 60 | two);
+    def number:
+        if test("^[0-9]{1,18}([.,][0-9]+)?$") then sub(","; ".") | tonumber else null end;
+    def spaces($count): " " * ([0, $count] | max) // "";
+
+    24 as $width
+    | "foreground=\"#a6adc8\"" as $secondary
+    | "foreground=\"#7f849c\"" as $muted
+    | "<span size=\"4pt\"> </span>" as $gap
+    | ($metadata | split("\u001f") | if length == 4 then . else ["", "", "", ""] end)
+        as [$raw_title, $raw_artist, $raw_album, $length_us]
+    | ($raw_title | clean) as $title
+    | ($raw_artist | clean) as $artist
+    | ($raw_album | clean) as $album
+    | ($player | player_label | clean | shorten(15)) as $name
+    | (if $status == "Playing" then "Playing"
+       elif $status == "Paused" then "Paused"
+       elif $status == "Stopped" then "Stopped"
+       else "" end) as $state
+    | (($name | escape | span($secondary)) +
+        if $state == "" then "" else
+            spaces($width - ($name | length) - ($state | length)) +
+            ($state | span(if . == "Playing" then "foreground=\"#a6e3a1\"" else $muted end))
+        end) as $header
+    | [if $title != "" then ($title | shorten(40) | escape | span("size=\"125%\" weight=\"bold\"")) else empty end,
+       if $artist != "" and $artist != $title then ($artist | shorten(44) | escape | span($secondary)) else empty end,
+       if $album != "" and $album != $title and $album != $artist then
+           ($album | shorten(44) | escape | span($muted + " size=\"90%\"")) else empty end] as $track
+    | ($length_us | number | if . != null and . > 0 then . / 1000000 else null end) as $duration
+    | ($position | number) as $elapsed
+    | (if $duration != null and $elapsed != null then
+           ([$elapsed, $duration] | min) as $clamped
+           | ($width * $clamped / $duration | round) as $filled
+           | ($clamped | time_label) as $left
+           | ($duration | time_label) as $right
+           | [(if $filled > 0 then "━" * $filled | span("foreground=\"#89b4fa\"") else "" end) +
+              (if $filled < $width then "━" * ($width - $filled) | span("foreground=\"#45475a\"") else "" end),
+              (($left + spaces($width - ($left | length) - ($right | length)) + $right) | span($secondary))]
+       else [] end) as $progress
+    | {text: ($icon + " " + (if $artist == "" then "" else $artist + " - " end) +
+              (if $title == "" then "Unknown title" else $title end) | escape),
+       class: $class,
+       tooltip: ([$header] + (if $track == [] then [] else [$gap] + $track end) +
+                 (if $progress == [] then [] else [$gap] + $progress end) | join("\n"))}'
