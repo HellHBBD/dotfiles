@@ -277,6 +277,7 @@ def command_argv(limits, environment, command):
         "--collect",
         "--wait",
         "--pipe",
+        "--pty",
         "--same-dir",
         f"--setenv=MAKEFLAGS=-j{jobs}",
         f"--setenv=CMAKE_BUILD_PARALLEL_LEVEL={jobs}",
