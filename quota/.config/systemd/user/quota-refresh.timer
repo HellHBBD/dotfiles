@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the usage-window schedulers hourly from 06:35 to 22:35
+
+[Timer]
+OnCalendar=*-*-* 06..22:35:00
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

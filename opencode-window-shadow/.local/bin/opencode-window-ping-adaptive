@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+import fcntl
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HOME = Path.home()
+CACHE = HOME / ".cache/codex-ping-tests"
+STATE = CACHE / "adaptive-state.json"
+
+def main():
+    now = datetime.now(ZoneInfo("Asia/Taipei"))
+    minute = now.hour * 60 + now.minute
+
+    # 僅在每天 06:00 至 22:59 之間執行
+    if not (360 <= minute <= 1379):
+        print("SKIP: Outside active hours")
+        return 0
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+
+    with (CACHE / "adaptive.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("SKIP: Another request is running")
+            return 0
+
+        policy = runpy.run_path(str(HOME / ".local/bin/opencode-window-production.py"))
+        state = json.loads(STATE.read_text())
+        if not policy["consume_permit"](state, policy["clock"]()):
+            print("SKIP: No fresh scheduler permit")
+            return 0
+
+        auth = HOME / ".local/share/opencode/auth.json"
+        try:
+            record = json.loads(auth.read_text()).get("openai", {})
+            if record.get("type") != "oauth":
+                raise ValueError("OpenAI OAuth unavailable")
+        except (OSError, ValueError, AttributeError):
+            print("FAIL: ChatGPT OAuth authentication preflight")
+            return 1
+
+        began = time.clock_gettime(time.CLOCK_BOOTTIME)
+        state["last_attempt"] = time.time()
+        if policy["active_due"](state["last_attempt"]) != state["last_attempt"]:
+            print("SKIP: Outside active hours")
+            return 0
+        policy["write"](STATE, state)
+
+        print("START:", now.isoformat(), flush=True)
+
+        with tempfile.TemporaryDirectory() as folder:
+            config = {
+                "$schema": "https://opencode.ai/config.json",
+                "model": "openai/gpt-6-luna",
+                "plugin": [],
+                "mcp": {},
+                "agent": {
+                    "ping": {
+                        "mode": "primary",
+                        "prompt": "Reply exactly OK.",
+                        "permission": {"*": "deny"}
+                    }
+                }
+            }
+            Path(folder, "opencode.json").write_text(
+                json.dumps(config)
+            )
+
+            env = os.environ.copy()
+            for key in (
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENCODE_API_KEY"
+            ):
+                env.pop(key, None)
+
+            env["OPENCODE_CONFIG"] = str(
+                Path(folder, "opencode.json")
+            )
+            env["OPENCODE_CONFIG_DIR"] = folder
+            # Otherwise ~/.claude/CLAUDE.md is added to the prompt.
+            env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+
+            cmd = [
+                "opencode", "run",
+                "--model", "openai/gpt-6-luna",
+                "--variant", "none",
+                "--agent", "ping",
+                "--format", "json",
+                "Reply OK only."
+            ]
+
+            try:
+                p = subprocess.run(
+                    cmd, cwd=folder, env=env,
+                    capture_output=True, text=True,
+                    timeout=90
+                )
+            except subprocess.TimeoutExpired:
+                print("FAIL: Request timed out")
+                return 1
+            finally:
+                # The clock may have been corrected during the request.
+                took = time.clock_gettime(time.CLOCK_BOOTTIME) - began
+                state["last_attempt"] = time.time() - took
+                policy["write"](STATE, state)
+
+            logfile = CACHE / (
+                "adaptive-" + now.strftime("%Y%m%d_%H%M%S") + ".jsonl"
+            )
+            logfile.write_text(p.stdout)
+            logfile.chmod(0o600)
+
+            if p.returncode != 0:
+                print(f"FAIL: OpenCode exit code {p.returncode}")
+                print("Usage log:", logfile)
+                return 1
+
+            steps = []
+            texts = []
+            for line in p.stdout.splitlines():
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                part = e.get("part")
+                if not isinstance(part, dict):
+                    continue
+                if e.get("type") == "step_finish":
+                    if isinstance(part.get("tokens"), dict):
+                        steps.append(part["tokens"])
+                if e.get("type") == "text":
+                    texts.append(part.get("text", ""))
+
+            reply = "".join(texts).strip()
+            if reply != "OK" or not steps:
+                print("FAIL: Invalid reply or missing usage")
+                print("Usage log:", logfile)
+                return 1
+
+            inp = sum(t.get("input", 0) for t in steps)
+            output = sum(t.get("output", 0) for t in steps)
+            cached = sum(
+                t.get("cache", {}).get("read", 0)
+                for t in steps
+            )
+
+            state["last_success"] = time.time()
+            policy["write"](STATE, state)
+
+            print(f"Non-cached: {inp:,}")
+            print(f"Cached: {cached:,}")
+            print(f"Output: {output:,}")
+            print(f"Effective: {inp+output:,}")
+            print("PASS:", datetime.now().astimezone().isoformat())
+            print("Usage log:", logfile)
+            return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

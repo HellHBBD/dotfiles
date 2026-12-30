@@ -1,0 +1,16 @@
+[Unit]
+Description=Read Codex quota for the OpenCode scheduler
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/.local/bin/opencode-window-shadow observe
+TimeoutStartSec=20s
+TimeoutStopSec=2s
+KillMode=control-group
+MemoryMax=384M
+CPUQuota=50%
+TasksMax=64
+Nice=10
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes

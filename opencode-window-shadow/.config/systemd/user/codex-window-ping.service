@@ -1,0 +1,7 @@
+[Unit]
+Description=Minimal Codex request for usage window
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/opencode-window-ping-adaptive
+TimeoutStartSec=130s

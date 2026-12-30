@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh the Claude and Codex usage-window schedulers
+
+[Service]
+Type=oneshot
+# After a suspend, systemd fires a timer that elapsed meanwhile. Skip such a late
+# run; a start by hand has no TRIGGER_UNIT and always runs.
+ExecCondition=/bin/sh -c '[ -z "$$TRIGGER_UNIT" ] && exit 0; case "$$(date +%%H%%M)" in 0[6-9]35|1[0-9]35|2[0-2]35) ;; *) exit 1 ;; esac'
+ExecStart=/usr/bin/python3 -B %h/.local/bin/quota refresh --report
+# Longer than the slowest scheduler's timeout, plus the wait for another command
+TimeoutStartSec=720s
+Nice=10
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes

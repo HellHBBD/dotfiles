@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Start a new Claude five-hour usage window soon after the previous one ends.
+
+A request is sent unless a window is known to be active, so that an early reset
+is noticed. An unnecessary request is harmless.
+
+Each run evaluates once and arms a one-shot user timer for the next run.
+
+  run      evaluate now (used by claude-window.service)
+  refresh  the same evaluation, by hand; no rule is bypassed
+  status   show the saved state and the armed timer; no network or model calls
+"""
+
+import fcntl
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+import traceback
+from datetime import datetime, timedelta
+from datetime import time as walltime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Taipei")
+OPEN, CLOSE = walltime(6, 0), walltime(23, 0)  # send in [OPEN, CLOSE)
+
+WINDOW = 5 * 3600
+MARGIN = 30  # wait this long after a reset
+RETRY = 1800  # no second request this soon after an attempt, however it went
+USAGE_TIMEOUT = 45
+REQUEST_TIMEOUT = 90
+CONFIRM_DELAY = 15  # usage can lag behind a request
+
+# An unused reset that stays almost five hours ahead is provisional. Reported
+# resets fall on 10-minute boundaries.
+FRESH = WINDOW - 15 * 60
+SLIDE = 30  # smaller changes are jitter
+
+# A saved time further ahead than this was written while the clock was wrong.
+FUTURE = 60
+
+UNIT = "claude-window"
+STATE_DIR = Path.home() / ".local/state/claude-window"
+COMMON = [
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--tools",
+    "",
+    "--no-session-persistence",
+]
+USAGE_CMD = [
+    "claude",
+    "-p",
+    "/usage",
+    *COMMON,
+    "--output-format",
+    "stream-json",
+    "--verbose",
+]
+REQUEST_CMD = [
+    *["claude", "-p", "Reply OK only.", "--model", "haiku"],
+    *["--system-prompt", "Reply exactly OK.", *COMMON, "--output-format", "json"],
+]
+
+clock = time.time
+sleep = time.sleep
+
+
+def uptime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)  # not moved by clock changes
+
+
+class Unavailable(Exception):
+    """Usage could not be read or understood."""
+
+
+WEEKLY = "weekly limit reached"
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def fmt(timestamp):
+    if not timestamp:
+        return "-"
+    return datetime.fromtimestamp(timestamp, TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+# State
+
+
+def load_state(now):
+    try:
+        state = json.loads((STATE_DIR / "state.json").read_text())
+        if not isinstance(state, dict):
+            raise ValueError("not an object")
+        return state
+    except FileNotFoundError:
+        return {}
+    except ValueError as error:
+        # Earlier requests are unknown, so hold off as after a failure.
+        log(f"State file is corrupt ({error}); starting over with a backoff")
+        return {"not_before": now + RETRY}
+
+
+def save_state(state):
+    temporary = STATE_DIR / "state.json.tmp"
+    with temporary.open("w") as file:
+        json.dump(state, file, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(STATE_DIR / "state.json")
+
+
+# Claude Code
+
+
+def claude_env():
+    """Drop everything that could select another account, provider or session."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key == "CLAUDE_CONFIG_DIR" or not key.startswith(("ANTHROPIC_", "CLAUDE"))
+    }
+
+
+def run_claude(command, timeout):
+    """Return (exit code, stdout); the exit code is None on a timeout."""
+    cwd = STATE_DIR / "empty"
+    cwd.mkdir(exist_ok=True)
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=claude_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        output = process.communicate(timeout=timeout)[0]
+        return process.returncode, output
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        return None, ""
+
+
+def parse_meter(limits, kind):
+    rows = [row for row in limits if row["kind"] == kind]
+    if len(rows) != 1:
+        raise ValueError(f"{len(rows)} '{kind}' rows")
+    percent, resets_at = rows[0]["percent"], rows[0]["resets_at"]
+    if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+        raise ValueError(f"bad '{kind}' percent")
+    if resets_at is not None:
+        parsed = datetime.fromisoformat(resets_at)
+        if parsed.tzinfo is None:
+            raise ValueError(f"'{kind}' reset has no time zone")
+        resets_at = parsed.timestamp()
+    return {"percent": percent, "resets_at": resets_at}
+
+
+def read_usage():
+    try:
+        code, output = run_claude(USAGE_CMD, USAGE_TIMEOUT)
+    except OSError as error:
+        raise Unavailable(f"cannot run claude: {error}") from error
+    if code != 0:
+        raise Unavailable("timed out" if code is None else f"exit code {code}")
+    try:
+        events = [json.loads(line) for line in output.splitlines() if line.strip()]
+        report = next(e["usage_report"] for e in events if e.get("usage_report"))
+        limits = report["rate_limits"]["limits"]
+        usage = {
+            "read_at": clock(),
+            "session": parse_meter(limits, "session"),
+            "weekly": parse_meter(limits, "weekly_all"),
+        }
+    except StopIteration:
+        raise Unavailable("no usage_report in the output") from None
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Unavailable(f"unexpected format: {error!r}") from error
+    log(
+        "Usage: session {}% resets {}; week {}% resets {}".format(
+            usage["session"]["percent"],
+            fmt(usage["session"]["resets_at"]),
+            usage["weekly"]["percent"],
+            fmt(usage["weekly"]["resets_at"]),
+        )
+    )
+    return usage
+
+
+def send_request():
+    """Send the minimal request and return (ok, detail, token counts)."""
+    try:
+        code, output = run_claude(REQUEST_CMD, REQUEST_TIMEOUT)
+    except OSError as error:
+        return False, f"cannot run claude: {error}", {}
+    if code is None:
+        return False, f"timed out after {REQUEST_TIMEOUT} s", {}
+    try:
+        result = json.loads(output)
+        tokens = {k: v for k, v in result["usage"].items() if k.endswith("_tokens")}
+        reply = str(result.get("result"))[:200]
+        failed = code != 0 or result["is_error"] is not False
+        generated = tokens.get("output_tokens", 0) > 0
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        return False, f"exit code {code}, unreadable result: {error!r}", {}
+    if failed or not generated:
+        return False, f"exit code {code}, reply {reply!r}", tokens
+    return True, f"reply {reply!r}", tokens
+
+
+# Decisions
+
+
+def within_hours(timestamp):
+    """Move a time outside the allowed hours to the next opening."""
+    local = datetime.fromtimestamp(timestamp, TZ)
+    if OPEN <= local.time() < CLOSE:
+        return timestamp
+    day = local.date() + timedelta(days=local.time() >= CLOSE)
+    return datetime.combine(day, OPEN, tzinfo=TZ).timestamp()
+
+
+def in_future(meter, now):
+    return meter["resets_at"] is not None and meter["resets_at"] > now
+
+
+def mark_provisional(usage, previous):
+    """Flag a reset that moved while unused and almost a full window ahead."""
+    session, old = usage["session"], (previous or {}).get("session", {})
+    if (
+        session["percent"] == 0
+        and old.get("percent") == 0
+        and session["resets_at"]
+        and old.get("resets_at")
+        and old["resets_at"] > usage["read_at"]
+        and session["resets_at"] - usage["read_at"] >= FRESH
+        and old["resets_at"] - previous["read_at"] >= FRESH
+        and session["resets_at"] - old["resets_at"] > SLIDE
+    ):
+        session["provisional"] = True
+
+
+def is_active(session, now):
+    return in_future(session, now) and not session.get("provisional")
+
+
+def last_attempt(state, now):
+    """Return when the last request was sent, or 0 if a wrong clock left it ahead.
+
+    A rejected time stays rejected when the real time catches up with it.
+    """
+    request = state.get("last_request")
+    if not request:
+        return 0
+    if request["at"] > now + FUTURE:
+        request["wrong_clock"] = True
+    return 0 if request.get("wrong_clock") else request["at"]
+
+
+def decide(usage, state, now):
+    """Return (whether to send, next evaluation, reason). `usage` None: unreadable."""
+    saved = state.get("usage", {})
+    weekly = (usage or saved).get("weekly")
+    if weekly and weekly["percent"] >= 100:
+        if in_future(weekly, now):
+            return False, within_hours(weekly["resets_at"] + MARGIN), WEEKLY
+        if usage and weekly["resets_at"] is None:
+            return False, within_hours(now + RETRY), WEEKLY
+
+    request, attempt = state.get("last_request", {}), last_attempt(state, now)
+    if usage:
+        session = usage["session"]
+        if is_active(session, now):
+            state["window_end"] = session["resets_at"]
+            if (
+                request.get("status") == "unconfirmed"
+                and now < attempt + WINDOW
+            ):
+                request["status"] = "confirmed"
+            return False, within_hours(session["resets_at"] + MARGIN), "window active"
+        reset = session["resets_at"]
+        if reset and reset <= now < reset + MARGIN:
+            return False, within_hours(reset + MARGIN), "window ending"
+        state["window_end"] = None  # not started, whatever was expected before
+    else:
+        end = state.get("window_end", saved.get("session", {}).get("resets_at"))
+        if end and end > now + WINDOW + RETRY:  # too late for any window
+            state["window_end"] = end = None
+        if end and now < end + MARGIN:
+            return False, within_hours(end + MARGIN), "the known window has not ended"
+
+    if state.get("not_before", 0) > now + RETRY + FUTURE:
+        del state["not_before"]  # set by a wrong clock
+    attempted = attempt + RETRY if attempt else 0
+    blocked = min(max(attempted, state.get("not_before", 0)), now + RETRY)
+    due = within_hours(max(now, blocked))
+    if due <= now:
+        return True, None, "no active window"
+    if blocked > now:
+        if request.get("status") == "unconfirmed":
+            return False, due, "no active window; request unconfirmed"
+        return False, due, "no active window; backing off"
+    return False, due, "no active window; outside sending hours"
+
+
+def request_window(state):
+    """Send, re-read usage, and return (next evaluation, reason)."""
+    started, began = clock(), uptime()
+
+    def sent_at():
+        """The start in terms of the current clock, which may have been corrected."""
+        return clock() - (uptime() - began)
+
+    # Saved first, so a crash during the request still blocks an immediate retry.
+    state["last_request"] = request = {"at": started, "status": "started"}
+    state.pop("not_before", None)
+    save_state(state)
+
+    log("Sending one minimal request")
+    ok, detail, tokens = send_request()
+    log(
+        f"Request {'succeeded' if ok else 'FAILED'}: {detail}; tokens {json.dumps(tokens)}"
+    )
+    request.update(
+        at=sent_at(),
+        detail=detail,
+        tokens=tokens,
+        status="unconfirmed" if ok else "failed",
+    )
+    # Until usage says otherwise, a successful request opened a window.
+    if ok:
+        state["window_end"] = request["at"] + WINDOW
+    save_state(state)
+
+    try:
+        usage = read_usage()
+        if ok and not in_future(usage["session"], clock()):
+            sleep(CONFIRM_DELAY)
+            usage = read_usage()
+    except Unavailable as error:
+        log(f"Usage unavailable after the request: {error}")
+        request["at"] = sent_at()
+        if ok:
+            state["window_end"] = request["at"] + WINDOW
+        due = state["window_end"] + MARGIN if ok else clock() + RETRY
+        return (
+            within_hours(due),
+            f"request {request['status']}; usage unavailable: {error}",
+        )
+    mark_provisional(usage, state.get("usage"))
+    state["usage"] = usage
+    request["at"] = sent_at()
+    now, session = clock(), usage["session"]
+    exhausted = usage["weekly"]["percent"] >= 100
+
+    if is_active(session, now):
+        state["window_end"] = session["resets_at"]
+        if ok:
+            request["status"] = "confirmed"
+            if not exhausted:
+                reset = session["resets_at"]
+                return within_hours(reset + MARGIN), "new window confirmed"
+    elif ok and not exhausted:
+        state["window_end"] = request["at"] + WINDOW
+        due = within_hours(state["window_end"] + MARGIN)
+        return due, "request unconfirmed; window not confirmed"
+    # The attempt just recorded keeps this from asking for another request.
+    _, due, reason = decide(usage, state, now)
+    return due, f"request {request['status']}; {reason}"
+
+
+def evaluate(state):
+    state.pop("probe", None)
+    try:
+        usage, failure = read_usage(), None
+    except Unavailable as error:
+        log(f"Usage unavailable: {error}")
+        usage, failure = None, f"usage unavailable: {error}"
+    if usage:
+        mark_provisional(usage, state.get("usage"))
+    send, due, reason = decide(usage, state, clock())
+    if usage:
+        state["usage"] = usage
+    if send:
+        return request_window(state)
+    return due, failure or reason
+
+
+# systemd
+
+
+def systemctl(*arguments):
+    return subprocess.run(
+        ["systemctl", "--user", *arguments], check=False, capture_output=True, text=True
+    )
+
+
+def arm(due):
+    """Replace the one-shot timer; it starts the existing claude-window.service."""
+    # A calendar time that has already passed would never fire.
+    due = math.ceil(max(due, clock() + 5))
+    when = datetime.fromtimestamp(due, TZ).strftime("%Y-%m-%d %H:%M:%S")
+    systemctl("stop", f"{UNIT}.timer")
+    subprocess.run(
+        [
+            *["systemd-run", "--user", "--quiet", f"--unit={UNIT}"],
+            f"--on-calendar={when} {TZ.key}",
+            "--timer-property=AccuracySec=1s",
+        ],
+        check=True,
+    )
+    return due
+
+
+# Commands
+
+
+def run():
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE_DIR / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("Another evaluation is running; nothing to do")
+            return 0
+        code = 0
+        state = load_state(clock())
+        try:
+            due, reason = evaluate(state)
+        except Exception as error:  # noqa: BLE001 - always arm the next run
+            traceback.print_exc()
+            due, reason, code = (
+                within_hours(clock() + RETRY),
+                f"internal error: {error!r}",
+                1,
+            )
+        state.update(evaluated_at=clock(), next_at=due, reason=reason)
+        save_state(state)
+        state["next_at"] = arm(due)
+        save_state(state)
+        log(f"Decision: {reason}. Next evaluation: {fmt(state['next_at'])}")
+        return code
+
+
+def status():
+    state = load_state(clock())
+    empty = {"percent": "-", "resets_at": None}
+    usage = state.get("usage", {})
+    session, weekly = usage.get("session", empty), usage.get("weekly", empty)
+    request = state.get("last_request")
+    timer = systemctl(
+        "show", f"{UNIT}.timer", "--property=NextElapseUSecRealtime", "--value"
+    )
+    log(f"Last evaluation  {fmt(state.get('evaluated_at'))}")
+    log(f"Decision         {state.get('reason', '-')}")
+    log(f"Next evaluation  {fmt(state.get('next_at'))}")
+    log(f"Armed timer      {timer.stdout.strip() or 'none'}")
+    log(f"Usage read       {fmt(usage.get('read_at'))}")
+    log(f"  Session        {session['percent']}%, resets {fmt(session['resets_at'])}")
+    log(f"  Week           {weekly['percent']}%, resets {fmt(weekly['resets_at'])}")
+    attempt = last_attempt(state, clock())
+    blocked = max(attempt + RETRY if attempt else 0, state.get("not_before", 0))
+    if blocked > clock():
+        log(f"Backoff until    {fmt(blocked)}")
+    if request:
+        at = fmt(attempt) if attempt else "unknown time (wrong clock)"
+        log(f"Last request     {at}, {request['status']}")
+        log(f"  Result         {request.get('detail', '-')}")
+        log(f"  Tokens         {json.dumps(request.get('tokens', {}))}")
+    else:
+        log("Last request     none")
+    return 0
+
+
+def main(arguments):
+    commands = {"run": run, "refresh": run, "status": status}
+    if len(arguments) != 1 or arguments[0] not in commands:
+        print(__doc__.strip(), file=sys.stderr)
+        return 0 if arguments in (["-h"], ["--help"]) else 2
+    os.umask(0o077)
+    return commands[arguments[0]]()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

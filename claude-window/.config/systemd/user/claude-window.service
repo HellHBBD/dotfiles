@@ -1,0 +1,12 @@
+[Unit]
+Description=Evaluate the Claude five-hour usage window
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/.local/bin/claude-window run
+# Up to four usage reads (45 s each), one request (90 s) and a short wait
+TimeoutStartSec=330s
+Nice=10
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes

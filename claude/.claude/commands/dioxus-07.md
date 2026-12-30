@@ -1,0 +1,1 @@
+../../../opencode/.config/opencode/skills/core-dioxus-07/SKILL.md

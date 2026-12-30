@@ -1,0 +1,12 @@
+[Unit]
+Description=Dynamic OpenCode usage-window scheduler
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u %h/.local/bin/opencode-window-scheduler
+Restart=on-failure
+RestartSec=30min
+UMask=0077
+
+[Install]
+WantedBy=default.target

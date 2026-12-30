@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""Inspect subscription quota and refresh the production scheduler."""
+
+import argparse
+import json
+import os
+import runpy
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+
+SERVICE = "opencode-window-shadow.service"
+CACHE = Path.home() / ".cache/opencode-window-shadow"
+SCHEDULER = Path.home() / ".local/bin/opencode-window-scheduler"
+SHORT, WEEK = 300, 10080
+BUFFER = 30
+TIMEOUT = 15
+MAX_WIRE = 64 * 1024
+CLOCK_TOLERANCE = 5
+COMMAND = (
+    "/usr/bin/codex", "app-server", "--listen", "stdio://",
+    "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
+    "-c", "analytics.enabled=false", "-c", "features.plugins=false",
+)
+
+
+class ObservationError(Exception):
+    """Messages are fixed locally; never include subprocess output."""
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def decode(data):
+    return json.loads(data, object_pairs_hook=unique_object)
+
+
+class Rpc:
+    def __init__(self, child, timeout):
+        self.child = child
+        self.until = time.monotonic() + timeout
+        self.pending = b""
+        self.remaining = MAX_WIRE
+        os.set_blocking(child.stdin.fileno(), False)
+
+    def send(self, method, params=None, request_id=None):
+        message = {"method": method}
+        if params is not None:
+            message["params"] = params
+        if request_id is not None:
+            message["id"] = request_id
+        data = json.dumps(message).encode() + b"\n"
+        if os.write(self.child.stdin.fileno(), data) != len(data):
+            raise ObservationError("Incomplete App Server write")
+
+    def receive(self, request_id):
+        while True:
+            remaining = self.until - time.monotonic()
+            if remaining <= 0:
+                raise ObservationError("App Server timed out")
+            if b"\n" not in self.pending:
+                if not select.select([self.child.stdout], [], [], remaining)[0]:
+                    raise ObservationError("App Server timed out")
+                chunk = os.read(self.child.stdout.fileno(), 4096)
+                if not chunk:
+                    raise ObservationError("App Server closed before replying")
+                self.remaining -= len(chunk)
+                if self.remaining < 0:
+                    raise ObservationError("App Server output exceeded limit")
+                self.pending += chunk
+                continue
+            line, self.pending = self.pending.split(b"\n", 1)
+            msg = decode(line)
+            if not isinstance(msg, dict) or msg.get("jsonrpc", "2.0") != "2.0":
+                raise ObservationError("Invalid App Server envelope")
+            if "id" not in msg and isinstance(msg.get("method"), str) and not (
+                "error" in msg or "result" in msg
+            ):
+                continue  # Unsolicited notification, never a command to act on.
+            if (type(msg.get("id")) is not int or msg["id"] != request_id
+                    or "method" in msg or "error" in msg
+                    or not isinstance(msg.get("result"), dict)):
+                raise ObservationError("App Server RPC failed or returned an invalid response")
+            return msg["result"]
+
+    def call(self, request_id, method, params=None):
+        self.send(method, params, request_id)
+        return self.receive(request_id)
+
+
+def app_env():
+    env = os.environ.copy()
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENCODE_API_KEY", "OPENAI_BASE_URL"):
+        env.pop(key, None)
+    env.update(RUST_LOG="off", RUST_BACKTRACE="0", CODEX_REMOTE_CONTROL_DISABLED="1")
+    return env
+
+
+def query(command=COMMAND, timeout=TIMEOUT):
+    try:
+        with subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True, env=app_env(), cwd="/",
+        ) as child:
+            try:
+                rpc = Rpc(child, timeout)
+                rpc.call(1, "initialize", {"clientInfo": {
+                    "name": "opencode-window-shadow", "version": "1.0",
+                }})
+                rpc.send("initialized")
+                account = rpc.call(2, "account/read", {"refreshToken": False}).get("account")
+                if not isinstance(account, dict) or (
+                    account.get("type"), account.get("planType")
+                ) != ("chatgpt", "plus"):
+                    raise ObservationError("App Server does not report a ChatGPT Plus login")
+                return rpc.call(3, "account/rateLimits/read")
+            finally:
+                # Kill the dedicated subprocess group even on a malformed reply.
+                # The service cgroup also contains any descendants that leave it.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    except (ValueError, RecursionError):
+        raise ObservationError("Invalid App Server JSON") from None
+    except OSError:
+        raise ObservationError("App Server process or pipe failure") from None
+
+
+def parse_limits(result, now):
+    def windows(bucket):
+        if not isinstance(bucket, dict) or bucket.get("limitId") != "codex":
+            raise ObservationError("Missing or unexpected Codex bucket identity")
+        if bucket.get("planType") != "plus":
+            raise ObservationError("Missing or unexpected quota plan")
+        parsed = {}
+        for slot in ("primary", "secondary"):
+            window = bucket.get(slot)
+            if not isinstance(window, dict):
+                raise ObservationError("Missing quota window")
+            minutes = window.get("windowDurationMins")
+            used, reset = window.get("usedPercent"), window.get("resetsAt")
+            if type(minutes) is not int or minutes not in (SHORT, WEEK) or minutes in parsed:
+                raise ObservationError("Unexpected or duplicate quota duration")
+            if type(used) not in (int, float) or not 0 <= used <= 100:
+                raise ObservationError("Invalid quota percentage")
+            # Reject milliseconds and implausible future values, but allow expired windows.
+            if type(reset) is not int or not 1577836800 <= reset <= now + minutes * 60 + 120:
+                raise ObservationError("Invalid quota reset timestamp")
+            parsed[minutes] = {"used": used, "reset": reset}
+        return {"five_hour": parsed[SHORT], "weekly": parsed[WEEK]}
+
+    by_id, singleton = result.get("rateLimitsByLimitId"), result.get("rateLimits")
+    if by_id is None:
+        return windows(singleton)
+    if not isinstance(by_id, dict) or set(by_id) != {"codex"}:
+        raise ObservationError("Unexpected or multiple quota buckets")
+    snapshot = windows(by_id["codex"])
+    if singleton is not None and windows(singleton) != snapshot:
+        raise ObservationError("Quota response representations disagree")
+    return snapshot
+
+
+def clock():
+    return {
+        "at": time.time(), "uptime": time.clock_gettime(time.CLOCK_BOOTTIME),
+        "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    }
+
+
+def elapsed(old, new):
+    wall, uptime = new["at"] - old["at"], new["uptime"] - old["uptime"]
+    if old["boot"] != new["boot"]:
+        return None, "Snapshot predates this boot; refresh before using it"
+    if uptime < 0 or wall < 0 or abs(wall - uptime) > CLOCK_TOLERANCE:
+        return None, "Clock changed; refresh before using the snapshot"
+    return int(uptime), None
+
+
+def decide(record, now, active_due, retry_due=0):
+    success = record.get("last_success")
+    if not success or record.get("error"):
+        return "unavailable", None, record.get("error") or "No quota observation yet"
+    _, stale = elapsed(success, now)
+    if stale:
+        return "unavailable", None, stale
+    five, week = success["five_hour"], success["weekly"]
+    if now["at"] >= week["reset"]:
+        return "ambiguous", None, "Observed weekly reset passed; refresh quota"
+    if week["used"] == 100:
+        target = week["reset"] + BUFFER
+        if five["used"] > 0:
+            target = max(target, five["reset"] + BUFFER)
+        return ("weekly_exhausted", active_due(max(target, retry_due)),
+                "Weekly quota exhausted; proposed recheck, not clearance to run")
+    if now["at"] >= five["reset"]:
+        return "ambiguous", None, "Observed five-hour reset passed; refresh quota"
+    if five["used"] == 0:
+        return "ambiguous", None, "Zero five-hour usage does not establish an active window"
+    return ("active", active_due(max(five["reset"] + BUFFER, retry_due)),
+            "Five-hour reset + 30s, adjusted for active hours and persisted retry; recheck before use")
+
+
+def reset_changes(previous, current):
+    return [key for key in ("five_hour", "weekly")
+            if previous and previous[key]["reset"] != current[key]["reset"]]
+
+
+def load(directory):
+    try:
+        return decode((directory / "latest.json").read_bytes())
+    except FileNotFoundError:
+        return {}
+
+
+def report(record, now):
+    scheduler = runpy.run_path(str(SCHEDULER))
+    fmt, next_due = scheduler["fmt"], scheduler["next_due"]
+    local = None
+    retry = 0
+    try:
+        state = scheduler["read_state"]()
+        local = next_due(now["at"], state)
+        if state.get("last_attempt"):
+            retry = state["last_attempt"] + scheduler["RETRY_DELAY"]
+    except (OSError, ValueError, RuntimeError, OverflowError, AttributeError):
+        pass
+    decision, proposal, rationale = decide(record, now, lambda t: next_due(t, {}), retry)
+    last = record.get("last_success")
+    age, age_error = elapsed(last, now) if last else (None, None)
+    if age_error and now["at"] >= last["at"] and last["boot"] != now["boot"]:
+        age = int(now["at"] - last["at"])  # Wall-clock estimate across boots.
+    output = {
+        "as_of": fmt(now["at"]),
+        "observed_at": fmt(record["attempt"]["at"]) if "attempt" in record else None,
+        "last_success_age_seconds": age,
+        "last_success_age_uncertainty": age_error,
+        "production_next": fmt(local) if local is not None else None,
+        "production_basis": "Scheduler --next from persisted state; excludes an in-memory failure backoff",
+        "proposed_next": fmt(proposal) if proposal is not None else None,
+        "difference_seconds": round(proposal - local, 3) if proposal is not None and local is not None else None,
+        "decision": decision, "rationale": rationale,
+        "reset_changes": record.get("reset_changes", []),
+        "error": record.get("error"),
+    }
+    if last:
+        output["last_success_at"] = fmt(last["at"])
+        for key in ("five_hour", "weekly"):
+            output[key] = {"used_percent": last[key]["used"], "reset": fmt(last[key]["reset"])}
+    return output
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            json.dump(value, out, allow_nan=False)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            temp.replace(path)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def observe_snapshot(directory, reader=query, read_clock=clock):
+    record = load(directory)
+    before = read_clock()
+    try:
+        result = reader()
+        after = read_clock()
+        _, clock_error = elapsed(before, after)
+        if clock_error:
+            raise ObservationError(clock_error)
+        current = after | parse_limits(result, after["at"])
+        record = {"attempt": after, "last_success": current,
+                  "reset_changes": reset_changes(record.get("last_success"), current)}
+    except ObservationError as exc:
+        after = read_clock()
+        record = {"attempt": after, "last_success": record.get("last_success"), "error": str(exc)}
+    write_json(directory / "latest.json", record)
+    return record, after
+
+
+def observe(directory, reader=query, read_clock=clock):
+    """Original shadow reporting fixture for regression tests."""
+    return report(*observe_snapshot(directory, reader, read_clock))
+
+
+def quota_status(record, now, fmt):
+    last = record.get("last_success")
+    age, stale = elapsed(last, now) if last else (None, None)
+    return {
+        "observed_at": fmt(record.get("attempt", {}).get("at")),
+        "last_success_at": fmt(last["at"]) if last else None,
+        "last_success_age_seconds": age,
+        "stale_reason": record.get("error") or stale or (
+            "Weekly reset passed" if last and last["weekly"]["reset"] <= now["at"] else
+            "Five-hour reset passed" if last and last["five_hour"]["reset"] <= now["at"] else
+            "Cached; fresh quota required before inference" if age is not None and age >= 20 else None
+        ),
+        "error": record.get("error"), "reset_changes": record.get("reset_changes", []),
+    } | ({key: {"used_percent": last[key]["used"], "reset": fmt(last[key]["reset"])}
+         for key in ("five_hour", "weekly")} if last else {})
+
+
+REASONS = {
+    "active": "Waiting for quota reset",
+    "window_ending": "Reset just passed; waiting out the safety buffer",
+    "weekly_exhausted": "Weekly quota exhausted",
+    "weekly_reset_buffer": "Waiting for the weekly reset safety buffer",
+    "request_unconfirmed": "Request sent; quota window not confirmed yet",
+    "request_backoff": "Waiting before retry",
+    "outside_active_hours": "Waiting for active hours",
+    "quota_unavailable": "Quota information unavailable; waiting to recheck",
+    "eligible": "Eligible for evaluation",
+}
+
+
+def local_time(value, tz):
+    try:
+        if isinstance(value, str):
+            stamp = datetime.fromisoformat(value)
+            return stamp.astimezone(tz) if stamp.tzinfo else None
+        if type(value) in (int, float) and value > 0:
+            return datetime.fromtimestamp(value, tz)
+    except (ValueError, OSError, OverflowError):
+        pass
+    return None
+
+
+def stamp(value, now):
+    date = local_time(value, now.tzinfo)
+    if date is None:
+        return "Unavailable"
+    days = (date.date() - now.date()).days
+    label = {0: "Today", 1: "Tomorrow"}.get(days)
+    if not label:
+        label = date.strftime("%b %d") if date.year == now.year else date.date().isoformat()
+    return f"{label} {date:%H:%M:%S}"
+
+
+def span(seconds):
+    seconds = int(seconds)
+    values = []
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m"), (1, "s")):
+        count, seconds = divmod(seconds, size)
+        if count:
+            values.append(f"{count}{unit}")
+    return " ".join(values[:3]) or "0s"
+
+
+def countdown(value, now, past):
+    date = local_time(value, now.tzinfo)
+    if date is None:
+        return "Unavailable"
+    seconds = date.timestamp() - now.timestamp()
+    return span(seconds) if seconds > 0 else past
+
+
+class Terminal:
+    def __init__(self, stream=None):
+        self.stream = stream or sys.stdout
+        self.width = max(16, shutil.get_terminal_size((80, 24)).columns)
+        self.color = self.stream.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb"
+        try:
+            "█░–".encode(self.stream.encoding or "ascii")
+            self.unicode = True
+        except UnicodeError:
+            self.unicode = False
+
+    def line(self, text="", indent="", tone=None):
+        # Escape nonprinting input; never let a status detail inject terminal controls.
+        text = "".join(c if c.isprintable() else " " for c in str(text))
+        if not self.unicode:
+            text = text.replace("—", "-").encode(self.stream.encoding or "ascii", "replace").decode(self.stream.encoding or "ascii")
+        lines = textwrap.wrap(text, self.width, subsequent_indent=indent,
+                              replace_whitespace=False) or [""]
+        for line in lines:
+            if self.color and tone:
+                line = f"\x1b[{tone}m{line}\x1b[0m"
+            print(line, file=self.stream)
+
+    def section(self, title):
+        self.line(f"=== {title} ===", tone="1")
+
+    def row(self, name, value, tone=None):
+        self.line(f"{name + ':':<15} {value}", indent=" " * (16 if self.width >= 42 else 2), tone=tone)
+
+    def bar(self, left):
+        width = min(20, max(4, self.width - 29))
+        filled = round(left * width / 100)
+        full, empty = ("█", "░") if self.unicode else ("#", "-")
+        return f"[{full * filled}{empty * (width - filled)}]"
+
+
+def command_output(command):
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=3)
+        return result.stdout if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def unit_status(service):
+    values = command_output(["systemctl", "--user", "show", service,
+                             "-p", "UnitFileState", "-p", "ActiveState"])
+    return dict(line.split("=", 1) for line in values.splitlines() if "=" in line)
+
+
+def request_summary(journal, tz):
+    """Summarize only one runner invocation; never combine metrics from two runs."""
+    runs = {}
+    for line in journal.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        invocation, message = entry.get("_SYSTEMD_INVOCATION_ID"), entry.get("MESSAGE")
+        if not isinstance(invocation, str) or not invocation or not isinstance(message, str):
+            continue
+        run = runs.setdefault(invocation, {})
+        label, _, value = message.partition(": ")
+        if label in {"START", "PASS", "FAIL", "SKIP"}:
+            try:
+                run["journal_time"] = int(entry["__REALTIME_TIMESTAMP"]) / 1e6
+            except (KeyError, ValueError, TypeError):
+                pass
+        if label == "START":
+            run.update(start=local_time(value, tz), outcome="Outcome unknown")
+        elif label == "PASS":
+            end = local_time(value, tz)
+            if end:
+                run.update(end=end, outcome="SUCCESS")
+        elif label == "FAIL":
+            run.update(outcome=f"FAILED — {value}")
+        elif label == "SKIP":
+            run.update(outcome=f"SKIPPED — {value}")
+        elif label in {"Non-cached", "Cached", "Output", "Effective"}:
+            try:
+                run[label] = int(value.replace(",", ""))
+            except ValueError:
+                pass
+    return next((run for run in reversed(runs.values()) if "outcome" in run), {})
+
+
+def last_request(policy):
+    return request_summary(command_output([
+        "journalctl", "--user", "-u", policy["PING"], "-n", "60", "--no-pager",
+        "-o", "json", "--output-fields=MESSAGE,_SYSTEMD_INVOCATION_ID",
+    ]), policy["TZ"])
+
+
+def show_request(out, run, now):
+    start, end = run.get("start"), run.get("end")
+    when = start or end
+    out.row("Time", stamp(when.isoformat() if when else run.get("journal_time"), now))
+    outcome = run.get("outcome", "Unavailable")
+    out.row("Result", outcome, "32" if outcome == "SUCCESS" else "31" if outcome.startswith("FAILED") else "33")
+    if start and end and end >= start:
+        out.row("Duration", f"{(end - start).total_seconds():.1f}s")
+    if all(key in run for key in ("Effective", "Non-cached", "Cached", "Output")):
+        cached = f"; {run['Cached']:,} cached input excluded" if run["Cached"] else ""
+        out.row("Tokens", f"{run['Effective']:,} ({run['Non-cached']:,} input + {run['Output']:,} output{cached})")
+
+
+def schedule_reason(view, now, policy, run=None):
+    phase, kind = view.get("phase"), view.get("decision")
+    if phase == "stopped":
+        return "Scheduler stopped"
+    if phase == "evaluating":
+        return "Checking quota and eligibility"
+    if phase == "request":
+        return "Request handling in progress; outcome pending"
+    if phase != "waiting":
+        return f"Unknown scheduler phase: {phase or 'unavailable'}"
+    if kind == "request_unconfirmed" and run:
+        if view.get("event") == "request_succeeded" and run.get("outcome") == "SUCCESS":
+            return "Request succeeded; quota-window activation not confirmed"
+    reason = REASONS.get(kind, f"Unknown decision: {kind or 'unavailable'}")
+    if kind == "active" and policy["active_due"](now.timestamp()) > now.timestamp():
+        reason = "Outside active hours; established quota window"
+    if view.get("event") == "clock_change":
+        reason += "; recalculated after a system clock change"
+    return reason
+
+
+def show_schedule(out, view, now, policy, run=None, *, remaining=False):
+    due, inference = view.get("next_evaluation"), view.get("earliest_inference")
+    candidate = local_time(inference, now.tzinfo)
+    out.row("Next check", stamp(due, now))
+    out.row("Next request", f"{stamp(inference, now)} (earliest)" if candidate and candidate >= now else
+            "Awaiting recalculation" if candidate else "Not established")
+    if remaining:
+        out.row("Remaining", countdown(due, now, "Due or awaiting recalculation"), "2")
+    out.row("Reason", schedule_reason(view, now, policy, run))
+    retry = view.get("request_retry_not_before")
+    retry_time = local_time(retry, now.tzinfo)
+    if retry_time and retry_time > now:
+        out.row("Retry after", stamp(retry, now), "33")
+
+
+def show_quota(out, quota, now, *, compact=False):
+    for name, key in (("5-hour", "five_hour"), ("Weekly", "weekly")):
+        window = quota.get(key, {})
+        used, reset = window.get("used_percent"), window.get("reset")
+        if type(used) not in (int, float) or not 0 <= used <= 100:
+            out.row(name, "Unavailable")
+            continue
+        left = 100 - used
+        percent = f"{left:g}% left"
+        if compact:
+            out.row(name, percent, "33" if left == 0 else None)
+        else:
+            out.line(f"{name:<7} {out.bar(left)} {percent}", tone="33" if left == 0 else None)
+            reset_time = local_time(reset, now.tzinfo)
+            out.row("  Reset at" if reset_time and reset_time <= now else "  Resets at", stamp(reset, now))
+            out.row("  Remaining", countdown(reset, now, "Reset passed; refresh needed"), "2")
+
+
+def show_status(out, view, quota, record, now, policy):
+    config = runpy.run_path(str(SCHEDULER))
+    unit = unit_status(policy["SCHEDULER"])
+    enable = {"enabled": "Enabled", "enabled-runtime": "Enabled (runtime)", "disabled": "Disabled"}
+    active = {"active": "Running", "inactive": "Stopped", "activating": "Starting", "failed": "Failed", "deactivating": "Stopping"}
+    start, end = config["ACTIVE_START"], config["ACTIVE_END"]
+    last_minute = (datetime.combine(now.date(), end) - timedelta(minutes=1)).strftime("%H:%M")
+    run = last_request(policy)
+    out.section("OpenCode Window Scheduler")
+    enabled, running = unit.get("UnitFileState"), unit.get("ActiveState")
+    out.row("Scheduler", f"{enable.get(enabled, enabled or 'Enable state unknown')} / {active.get(running, running or 'Run state unknown')}")
+    if running in {"inactive", "failed"}:
+        view = {"phase": "stopped"}
+    out.row("Active hours", f"{start:%H:%M}{'–' if out.unicode else '-'}{last_minute} ({policy['TZ']})")
+    out.row("Current time", f"{now:%Y-%m-%d %H:%M:%S}")
+    out.line()
+    out.section("Quota (cached)")
+    show_quota(out, quota, now)
+    age = quota.get("last_success_age_seconds")
+    out.row("Quota updated", f"{span(age)} ago" if age is not None else stamp(quota.get("last_success_at"), now), "2")
+    if quota.get("stale_reason"):
+        out.row("Quota note", quota["stale_reason"], "33")
+    elif age is None:
+        out.row("Quota note", "No successful observation available", "33")
+    out.line()
+    out.section("Next Schedule")
+    show_schedule(out, view, now, policy, run)
+    out.row("Safety buffer", f"{policy['BUFFER']} seconds", "2")
+    out.line()
+    out.section("Last Request")
+    if not run:
+        out.row("Result", "Unavailable in recent journal", "33")
+        return
+    show_request(out, run, now)
+    if run.get("outcome") == "SUCCESS":
+        snap = record.get("last_success")
+        if snap and run.get("start") and run.get("end") and policy["correlate"](snap, {
+            "last_attempt": run["start"].timestamp(), "last_success": run["end"].timestamp(),
+        }):
+            out.row("Quota window", "Reset correlated with this request (cached observation)", "2")
+        else:
+            out.row("Quota window", "Activation not confirmed by the available observation", "2")
+
+
+def schedule_change(before, after, now):
+    old, new = (local_time(view.get("next_evaluation"), now.tzinfo) for view in (before, after))
+    if not new:
+        return "Became unavailable" if old else "Unavailable"
+    if not old:
+        return "Deadline established"
+    delta = int(new.timestamp() - old.timestamp())
+    if not delta:
+        return "Unchanged"
+    amount = f"{abs(delta)} {'second' if abs(delta) == 1 else 'seconds'}" if abs(delta) < 60 else span(abs(delta))
+    return f"{amount} {'earlier' if delta < 0 else 'later'}"
+
+
+def show_update(out, action, before, view, quota, now, policy, started):
+    out.section("Refresh Quota" if action == "refresh" else "Evaluate Schedule")
+    error = view.get("quota_error") or quota.get("error")
+    retrieval = f"FAILED — {error}" if error else "SUCCESS" if quota.get("last_success_at") else "Unavailable"
+    out.row("Quota retrieval", retrieval, "31" if error else "32" if retrieval == "SUCCESS" else "33")
+    if error:
+        out.line("Last available quota (cached):", tone="2")
+    show_quota(out, quota, now, compact=True)
+    out.line()
+    out.section("Schedule Update")
+    out.row("Previous check", stamp(before.get("next_evaluation"), now))
+    out.row("Current check", stamp(view.get("next_evaluation"), now))
+    out.row("Change", schedule_change(before, view, now))
+    out.row("Reason", schedule_reason(view, now, policy))
+    event, phase = view.get("event"), view.get("phase")
+    if event == "request_succeeded":
+        out.row("Request sent", "Yes", "32")
+        run = last_request(policy)
+        if run.get("start") and run["start"].timestamp() >= started and run.get("outcome") == "SUCCESS":
+            show_request(out, run, now)
+        else:
+            out.row("Request result", "SUCCESS (request details unavailable)", "32")
+    elif event == "request_possibly_accepted":
+        out.row("Request sent", "Attempted; server acceptance unknown", "33")
+        run = last_request(policy)
+        if run.get("start") and run["start"].timestamp() >= started and run.get("outcome", "").startswith("FAILED"):
+            show_request(out, run, now)
+        else:
+            out.row("Request result", "Success not confirmed", "33")
+    elif phase == "stopped" or (phase == "waiting" and event == "refresh"):
+        out.row("Request sent", "No, by this operation")
+        if before.get("phase") == "request":
+            out.row("Prior request", "Already in progress when called; see status for its outcome", "2")
+    elif phase == "request":
+        out.row("Request sent", "Request handling in progress; outcome pending", "33")
+    else:
+        out.row("Request sent", "Unknown", "33")
+    if phase == "stopped":
+        out.row("Schedule", "Scheduler remains stopped")
+    elif view.get("next_evaluation"):
+        out.row("Schedule", "Next check armed" if not error else "Next check armed after quota lookup failure")
+    else:
+        out.row("Schedule", "No deadline acknowledged", "33")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("status", "refresh", "evaluate", "observe"), nargs="?", default="status",
+                        help="show quota and actual scheduler deadline, or request immediate reevaluation")
+    parser.add_argument("--json", action="store_true", help="use the existing machine-readable JSON format")
+    args = parser.parse_args()
+    policy = runpy.run_path(str(Path(__file__).resolve().with_name("opencode-window-production.py")))
+    if args.action == "observe":
+        if not os.environ.get("INVOCATION_ID"):
+            parser.error("use 'refresh' to run the observer inside its systemd service")
+        CACHE.mkdir(mode=0o700, exist_ok=True)
+        record, now = observe_snapshot(CACHE)
+        print(json.dumps(quota_status(record, now, policy["fmt"]), separators=(",", ":")))
+    else:
+        changing = args.action != "status"
+        started = time.time()
+        before = {}
+        if changing and not args.json:
+            try:
+                before = policy["status"]()
+            except (OSError, ValueError):
+                pass  # A missing comparison does not prevent a refresh.
+        try:
+            live = policy["refresh"]() if changing else policy["status"]()
+        except (OSError, RuntimeError) as exc:
+            if changing and not args.json:
+                parser.exit(1, f"Refresh not acknowledged: {exc}\nSchedule update and request outcome are unknown.\n")
+            parser.exit(1, f"Refresh failed: {exc}\n")
+        record, now = load(CACHE), clock()
+        quota = quota_status(record, now, policy["fmt"])
+        if args.json:
+            print(json.dumps({"scheduler": live, "quota": quota}, indent=2))
+        else:
+            out = Terminal()
+            at = datetime.fromtimestamp(now["at"], policy["TZ"])
+            if changing:
+                show_update(out, args.action, before, live, quota, at, policy, started)
+            else:
+                show_status(out, live, quota, record, at, policy)
+        if changing and (live.get("quota_error") or quota["error"]):
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

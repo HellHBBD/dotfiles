@@ -1,0 +1,20 @@
+# OpenCode v1, pinned. The Arch package `opencode` is already v2, and the AUR
+# package `opencode-bin` follows upstream releases, so neither can be relied on.
+# The checksum equals the digest GitHub publishes for the immutable v1.19.6 release.
+pkgname=dotfiles-opencode-v1
+pkgver=1.19.6
+pkgrel=1
+pkgdesc='OpenCode v1, pinned by the dotfiles repository'
+url='https://github.com/anomalyco/opencode'
+arch=(x86_64)
+license=(MIT)
+depends=(glibc ripgrep)
+provides=("opencode=$pkgver")
+conflicts=(opencode)
+options=(!strip !debug)
+source=("opencode-$pkgver.tar.gz::$url/releases/download/v$pkgver/opencode-linux-x64.tar.gz")
+sha256sums=(47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057)
+
+package() {
+    install -Dm755 opencode "$pkgdir/usr/bin/opencode"
+}

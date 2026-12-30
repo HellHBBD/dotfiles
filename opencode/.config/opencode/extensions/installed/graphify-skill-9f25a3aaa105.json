@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "installationId": "graphify-skill-9f25a3aaa105",
+  "sourceUrl": "https://github.com/Graphify-Labs/graphify",
+  "requestedRef": "v0.9.95",
+  "resolvedCommit": "92741d162b2094ffc2fed58cfbd8ee823e9da62c",
+  "componentType": "skill",
+  "originalSourcePath": "graphify/skill-opencode.md",
+  "targetPath": "~/.config/opencode/skills/graphify",
+  "originalName": "graphify",
+  "installedName": "graphify",
+  "scope": "global",
+  "riskClassification": "high",
+  "installedAt": "2026-08-09T13:17:36+08:00",
+  "updatedAt": "2026-10-24",
+  "backupRevision": "6a3139f441964211f15aad50f94fe33df435e4ff",
+  "backupPath": null,
+  "previousBaseline": {
+    "requestedRef": "v0.9.35",
+    "resolvedCommit": "9f25a3aaa1050913c2d8a1b9f0b0f0ed18296abd",
+    "backupRevision": "baseline-local-policy-approval-gated-readonly-query-20260810",
+    "backupPath": "~/.local/share/opencode-extension-manager/backups/graphify-skill-9f25a3aaa105/baseline-local-policy-approval-gated-readonly-query-20260810"
+  },
+  "governed": true,
+  "notes": "Local restricted adaptation, not an upstream skill replacement. Stable installation ID retained across updates. Build and plan may query verified AST-source active-workspace graphs and verify findings against confined current source. Queries may write cache/last_query_stamp; 0.9.95 query logging is opt-in and may be inherited. Explicit /graphify remains required for graphify extract --code-only --no-cluster. The first-party read-only verifier distinguishes code, source-checked package.json references/rationale, unverified import hints, empty AST entries and unused scan inventory. Module tokens/unresolved targets are never opened as paths; unrepresented media inventory content is never read. Explicit external graphs remain graph-only baselines. Package installation, remote backends, MCP, watchers, hooks, plugins, database export and external graph mutation remain disabled. Pre-update files are recoverable from backupRevision at their repository paths; older local backups are historical, not exact current-file backups.",
+  "compatibilityReview": {
+    "runtimeVersion": "0.9.95",
+    "runtimeManagement": "Existing user-managed uv tool installation; no installer or package manager executed by this update.",
+    "reviewedModules": ["cli.py", "build.py", "detect.py", "export.py", "querylog.py", "extract.py", "extractors/json_config.py", "extractors/engine.py"],
+    "findings": "Scoped installed-source review: code-only clears semantic extraction before backend selection; no-cluster uses the raw-write branch; Cargo and PostgreSQL introspection require excluded flags. package.json dependency references are sourced AST concept nodes, not source-less external stubs. Rationale is deterministically extracted from code comments/docstrings. JS rescue imports can carry module names or unresolved targets in source_file, including normalized package subpaths; these are unverified hints rather than filesystem sources. The extraction manifest is also a scan inventory: unrepresented media rows do not prove semantic extraction. Genuine semantic nodes still fail verification. Query logging is opt-in. Tag v0.9.95 peels to resolvedCommit. This is not a full dependency audit or reproducible-build attestation.",
+    "verification": "PASS: CLI, managed skill, command and release pins agree on 0.9.95; Git rollback revision contains the pre-update 0.9.35 records. First-party verifier passed 18 positive/negative regression tests and a resource-bounded read-only check of the explicitly named issue-159 graph: 393 indexed sources, 4 dependency references, 127 rationale nodes, 679 unverified hints, 344 empty AST entries, 1 inventory-only media row. No extraction, graph query, project code execution, package installation or model call performed. Verification checks source/format integrity, not whole-tree freshness or runtime behavior."
+  },
+  "localVerification": {
+    "policyRevision": "ast-source-v2",
+    "implementation": "~/.config/opencode/scripts/graphify-verify.py",
+    "implementationType": "first-party read-only Python standard-library helper, not an upstream custom tool",
+    "tests": "tools/test-graphify-verify.py",
+    "targetGraph": "~/codetrial/patch/worktrees/issue-159/graphify-out/graph.json"
+  }
+}

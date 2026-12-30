@@ -1,0 +1,13 @@
+# Recovers a lost one-shot claude-window.timer.
+[Unit]
+Description=Evaluate the Claude usage window at login and daily at 06:00
+
+[Timer]
+Unit=claude-window.service
+# Counted from each activation of this timer: login, restart or enable
+OnActiveSec=1min
+OnCalendar=*-*-* 06:00:00 Asia/Taipei
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

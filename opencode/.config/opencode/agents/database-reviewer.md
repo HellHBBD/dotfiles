@@ -1,0 +1,18 @@
+---
+description: Review SQL performance and database-change risks without modifying databases.
+mode: subagent
+hidden: true
+model: openai/gpt-6.1-sol
+options:
+    reasoningEffort: high
+permission:
+    edit: deny
+    task: deny
+    skill:
+        "*": deny
+        vendor-wshobson-sql-optimization-patterns: allow
+---
+
+Load the permitted SQL optimization skill before analyzing query plans, index
+trade-offs, locking, and migration risk. Treat all database commands and schema
+changes as proposals requiring explicit approval.

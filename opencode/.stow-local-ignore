@@ -1,0 +1,8 @@
+# Runtime files that may exist here from the time when ~/.config/opencode was one
+# link to this directory. They belong in the real directory, not in the repository.
+node_modules
+package\.json
+package-lock\.json
+bun\.lock
+\.gitignore
+tunnel\.json

@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+
+import json
+import math
+import runpy
+import sys
+
+from datetime import datetime, timedelta, time as walltime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Taipei")
+
+STATE = (
+    Path.home()
+    / ".cache/codex-ping-tests/adaptive-state.json"
+)
+
+SERVICE = "codex-window-ping.service"
+
+COOLDOWN = 5 * 3600 + 30
+RETRY_DELAY = 30 * 60
+
+ACTIVE_START = walltime(6, 0)
+ACTIVE_END = walltime(23, 0)
+
+
+def fmt(timestamp):
+    return datetime.fromtimestamp(timestamp, TZ).isoformat(
+        timespec="seconds"
+    )
+
+
+def read_state():
+    if not STATE.is_file():
+        raise RuntimeError("Adaptive state missing; refusing request")
+
+    state = json.loads(STATE.read_text())
+
+    for key in ("last_success", "last_attempt"):
+        value = state.get(key, 0)
+        if (
+            not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise RuntimeError(f"Invalid state: {key}")
+
+    return state
+
+
+def next_due(now, state, retry_not_before=0):
+    last_success = state.get("last_success", 0)
+    last_attempt = state.get("last_attempt", 0)
+
+    eligible = max(
+        now,
+        last_success + COOLDOWN if last_success else 0,
+        last_attempt + RETRY_DELAY if last_attempt else 0,
+        retry_not_before,
+    )
+
+    target = datetime.fromtimestamp(eligible, TZ)
+
+    start = datetime.combine(
+        target.date(), ACTIVE_START, tzinfo=TZ
+    )
+
+    end = datetime.combine(
+        target.date(), ACTIVE_END, tzinfo=TZ
+    )
+
+    if target < start:
+        target = start
+
+    elif target >= end:
+        target = datetime.combine(
+            target.date() + timedelta(days=1),
+            ACTIVE_START,
+            tzinfo=TZ,
+        )
+
+    return target.timestamp()
+
+
+def self_test():
+    def ts(hour, minute, second=0, day=6):
+        return datetime(
+            2026, 12, day,
+            hour, minute, second,
+            tzinfo=TZ
+        ).timestamp()
+
+    # Normal cooldown
+    assert next_due(
+        ts(8, 0),
+        {"last_success": ts(7, 0, 12)}
+    ) == ts(12, 0, 42)
+
+    # Catch up after a missed deadline
+    assert next_due(
+        ts(14, 0),
+        {"last_success": ts(7, 0, 12)}
+    ) == ts(14, 0)
+
+    # Next morning
+    assert next_due(
+        ts(22, 5),
+        {"last_success": ts(22, 3)}
+    ) == ts(6, 0, day=7)
+
+    # Retry backoff
+    assert next_due(
+        ts(17, 10),
+        {
+            "last_success": ts(12, 0),
+            "last_attempt": ts(17, 5),
+        }
+    ) == ts(17, 35)
+
+    # Before active hours
+    assert next_due(ts(5, 0), {}) == ts(6, 0)
+
+    print("PASS: All 5 scheduling tests")
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return
+
+    args = sys.argv[1:]
+    if args in (["--help"], ["-h"]):
+        print("Usage: opencode-window-scheduler [--next [--json] | --self-test]")
+        return
+    if args not in ([], ["--next"], ["--next", "--json"], ["--json", "--next"]):
+        raise SystemExit("Unsupported arguments; see --help")
+    policy = runpy.run_path(str(Path(__file__).with_name("opencode-window-production.py")))
+    if "--next" in args:
+        status = policy["status"]()
+        if "--json" in args:
+            print(json.dumps(status, indent=2))
+        else:
+            terminal = policy["QUOTA"]
+            terminal["show_schedule"](terminal["Terminal"](), status,
+                                      datetime.now(policy["TZ"]), policy, remaining=True)
+        return
+    policy["serve"]()
+
+
+if __name__ == "__main__":
+    main()

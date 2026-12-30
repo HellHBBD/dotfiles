@@ -1,0 +1,14 @@
+.ruff_cache/
+lazyvim.json
+tmux/.config/tmux/plugins
+
+# Runtime and integration files from when ~/.config/opencode linked here
+opencode/.config/opencode/.gitignore
+opencode/.config/opencode/bun.lock
+opencode/.config/opencode/node_modules/
+opencode/.config/opencode/package.json
+opencode/.config/opencode/package-lock.json
+opencode/.config/opencode/tunnel.json
+opencode/.config/opencode/herdr-opencode/
+opencode/.config/opencode/herdr-tui-session.js
+opencode/.config/opencode/plugins/herdr-agent-state.js

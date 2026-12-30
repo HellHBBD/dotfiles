@@ -1,0 +1,11 @@
+# Identity for clones of the public HellHBBD/dotfiles, included by ~/.gitconfig.
+# Signing is off because the GPG key contains a real name and e-mail address.
+[user]
+name = "HellHBBD"
+email = "119148121+HellHBBD@users.noreply.github.com"
+
+[commit]
+gpgSign = false
+
+[tag]
+gpgSign = false

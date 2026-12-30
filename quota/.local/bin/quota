@@ -1,0 +1,979 @@
+#!/usr/bin/env python3
+"""Manage the Claude and Codex usage-window schedulers.
+
+The schedulers stay separate; this only drives their commands, units and state.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from datetime import time as walltime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HOME = Path.home()
+REPO = Path(__file__).resolve().parents[3]  # the dotfiles repository
+UNITS = Path(".config/systemd/user")
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+HOURLY = "quota-refresh.timer"
+POLL = 0.2
+
+# Facts about the schedulers, used only to describe their recorded state
+TZ = ZoneInfo("Asia/Taipei")
+OPEN, CLOSE = walltime(6, 0), walltime(23, 0)
+MARGIN = 30  # both wait this long after a reset
+WINDOW, WEEK = 5 * 3600, 7 * 86400
+PROVISIONAL = 60  # an unused reset this close to a full window has not started
+RETRY_AFTER = 1800  # between two requests
+FUTURE = 60  # a saved time further ahead than this came from a wrong clock
+STALE_AFTER = 2 * 3600
+REUSE = 60  # a reading younger than this is not queried again
+
+WAITING = "Waiting for reset"
+READY = "Ready"
+REQUESTING = "Requesting"
+UNCONFIRMED = "Window unconfirmed"
+RETRY = "Retry pending"
+CLOSED = "Outside active hours"
+WEEKLY = "Weekly exhausted"
+NO_QUOTA = "Quota unavailable"
+STOPPED = "Scheduler stopped"
+DISABLED = "Disabled"
+UNKNOWN = "State unknown"
+
+clock = time.time
+
+
+class Failed(Exception):
+    """An operation on one scheduler did not succeed."""
+
+
+# Helpers
+
+
+def call(command, timeout=30):
+    try:
+        return subprocess.run(
+            command, check=False, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        raise Failed(f"timed out after {timeout} s") from None
+
+
+def systemctl(*arguments, timeout=30):
+    result = call(["systemctl", "--user", *arguments], timeout)
+    if result.returncode:
+        detail = result.stderr.strip() or f"exit code {result.returncode}"
+        raise Failed(f"systemctl {' '.join(arguments)}: {detail}")
+    return result.stdout
+
+
+def unit(name):
+    output = systemctl(
+        "show",
+        name,
+        "--timestamp=unix",
+        "-p",
+        "UnitFileState,ActiveState,NextElapseUSecRealtime",
+    )
+    return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+
+
+def is_active(name):
+    return unit(name).get("ActiveState") == "active"
+
+
+def is_idle(name):
+    return unit(name).get("ActiveState") in ("inactive", "failed")
+
+
+def stop(*names):
+    # systemd unloads a stopped transient timer, and stopping it again is an error.
+    for name in names:
+        if not is_idle(name):
+            systemctl("stop", name)
+
+
+def read_json(path):
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def wait_until(ready, timeout, what):
+    deadline = time.monotonic() + timeout
+    while not ready():
+        if time.monotonic() >= deadline:
+            raise Failed(f"{what} still running after {timeout} s")
+        time.sleep(POLL)
+
+
+@contextmanager
+def locked(path, timeout, what):
+    with path.open("a") as file:
+
+        def acquire():
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+        wait_until(acquire, timeout, what)
+        yield
+
+
+def restore_links(package, names):
+    """Recreate missing Stow links; `systemctl disable` deletes a linked unit's link."""
+    changed = False
+    for name in names:
+        link, target = HOME / UNITS / name, REPO / package / UNITS / name
+        if link.exists():
+            continue
+        if not target.exists():
+            raise Failed(f"missing {target}")
+        link.unlink(missing_ok=True)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(os.path.relpath(target, link.parent))
+        changed = True
+    if changed:
+        systemctl("daemon-reload")
+
+
+# Recorded state
+
+
+def timestamp(text):
+    return datetime.fromisoformat(text).timestamp() if text else None
+
+
+def elapse(info):
+    """Return when an active timer fires, or None."""
+    value = info.get("NextElapseUSecRealtime", "").lstrip("@")
+    if info.get("ActiveState") != "active" or not value.isdigit():
+        return None
+    return int(value) or None
+
+
+def margin(reset):
+    return reset + MARGIN if reset else None
+
+
+def from_wrong_clock(moment):
+    return bool(moment) and moment > clock() + FUTURE
+
+
+def is_open(moment):
+    return OPEN <= datetime.fromtimestamp(moment, TZ).time() < CLOSE
+
+
+def opening(moment):
+    """Return the last 06:00 at or before a time during active hours."""
+    return datetime.combine(
+        datetime.fromtimestamp(moment, TZ).date(), OPEN, tzinfo=TZ
+    ).timestamp()
+
+
+def settled(used, reset, read_at, length):
+    """Return the reset, or None when the reading shows a provisional one."""
+    unused = used == 0 and reset and read_at
+    if unused and abs(reset - read_at - length) <= PROVISIONAL:
+        return None
+    return reset
+
+
+@dataclass
+class View:
+    """What a scheduler has recorded, in the same terms for both."""
+
+    enabled: bool
+    running: bool  # evaluates now or has a next evaluation armed
+    requesting: bool
+    deadline: float | None  # as armed or reported, never computed
+    read_at: float | None
+    error: str | None  # why the last reading failed
+    session: tuple  # (percent used, reset time)
+    weekly: tuple
+    block: tuple  # (label, until) for what the scheduler says it waits for
+    last: tuple  # (time, result) of the last request
+    window_open: bool  # the reading itself shows an established window
+    hold_until: float | None = None  # after an unconfirmed request
+    wrong_clock: bool = False  # the last request's time cannot be right
+    failed: bool = False  # the last evaluation did not complete a reading
+    records: dict = field(default_factory=dict)  # evidence for `quota refresh`
+
+    def state(self, now):
+        """Return the one thing that blocks the next request."""
+        if not self.enabled:
+            return DISABLED
+        if not self.running:
+            return STOPPED
+        if self.requesting:
+            return REQUESTING
+        label, until = self.block
+        if label in (None, NO_QUOTA):
+            label, until = self.longest_block(now, until)
+        if label in (NO_QUOTA, UNKNOWN):
+            return label
+        if label == CLOSED:
+            return READY if is_open(now) else CLOSED
+        if until is None:
+            return label
+        # The block may end at night, and then the hours are what blocks longest.
+        if not is_open(max(until, now)):
+            return CLOSED
+        return label if until > now else READY
+
+    def reusable(self, now):
+        if self.error is not None or self.failed or self.read_at is None:
+            return False
+        return 0 <= now - self.read_at < REUSE
+
+    def longest_block(self, now, retry_at):
+        """Without a decision, use the last known quota and any retry delay."""
+        if self.read_at is None:
+            return NO_QUOTA, None
+        blocks = [(self.hold_until, UNCONFIRMED), (retry_at, RETRY)]
+        used, reset = self.session
+        if self.window_open and reset:  # it may have been reset since
+            blocks.append((reset + MARGIN, UNCONFIRMED))
+        used, reset = self.weekly
+        if used is not None and used >= 100 and reset:
+            blocks.append((reset + MARGIN, WEEKLY))
+        blocks = [block for block in blocks if block[0] and block[0] > now]
+        if blocks:
+            until, label = max(blocks)
+            return label, until
+        return (NO_QUOTA if self.error is not None else UNKNOWN), None
+
+    def is_stale(self, now, evaluation):
+        if self.error is not None or self.read_at is None:
+            return True
+        if from_wrong_clock(self.read_at):
+            return True
+        for _, reset in (self.session, self.weekly):
+            if not reset or not self.read_at < reset < now:
+                continue
+            # A reset at night is only read after the next opening.
+            due = reset + MARGIN
+            if is_open(due):
+                late = now > due + evaluation
+            else:
+                late = is_open(now) and now > opening(now) + evaluation
+                late = late or now - due > 24 * 3600
+            if late:
+                return True
+        return is_open(now) and now - max(self.read_at, opening(now)) > STALE_AFTER
+
+
+# Schedulers
+
+
+class Scheduler:
+    name = main_unit = package = ""
+    links = log_units = ()
+    timeout = 0  # longest expected evaluation, including a request
+
+    def state(self):
+        """Return "on", "off", or "partial" when enabled and running disagree."""
+        info = unit(self.main_unit)
+        enabled = info.get("UnitFileState") == "enabled"
+        active = info.get("ActiveState") == "active"
+        if enabled and active:
+            return "on"
+        return "off" if not enabled and self.stopped() else "partial"
+
+    def stopped(self):
+        return is_idle(self.main_unit)
+
+    def on(self):
+        if self.state() == "on" and self.armed():
+            return "already on"
+        restore_links(self.package, self.links)
+        systemctl("enable", "--now", self.main_unit)
+        self.settle()
+        return "turned on"
+
+    def off(self):
+        restore_links(self.package, self.links)
+        if self.state() == "off":
+            return "already off"
+        self.stop()
+        # Only once stopped: this deletes the link of a linked unit, and a running
+        # timer would fail without it. Put it back for the next `on`.
+        systemctl("disable", self.main_unit)
+        restore_links(self.package, self.links)
+        return "turned off"
+
+
+class Claude(Scheduler):
+    name, package = "Claude", "claude-window"
+    main_unit = "claude-window-daily.timer"
+    service, one_shot = "claude-window.service", "claude-window.timer"
+    links = (service, main_unit)
+    log_units = (service,)
+    timeout = 340  # claude-window.service allows itself 330 s
+
+    @property
+    def directory(self):
+        return HOME / ".local/state/claude-window"
+
+    def stopped(self):
+        return is_idle(self.main_unit) and is_idle(self.one_shot)
+
+    def armed(self):
+        return is_active(self.one_shot)
+
+    def settle(self):
+        # The daily timer evaluates a minute after it starts; do not wait for that.
+        if not self.armed():
+            systemctl("start", self.service, timeout=self.timeout)
+
+    def stop(self):
+        # A running evaluation arms the one-shot timer as it ends, so stop that
+        # timer again while holding the lock that every evaluation needs.
+        stop(self.main_unit, self.one_shot)
+        wait_until(lambda: is_idle(self.service), self.timeout, "evaluation")
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with locked(self.directory / "lock", self.timeout, "evaluation"):
+            stop(self.one_shot)
+
+    def evaluate(self):
+        # The same evaluation as `claude-window refresh`, but giving up on it here
+        # cannot kill a request, and its output reaches the service's journal.
+        systemctl("start", self.service, timeout=self.timeout)
+
+    def view(self):
+        state = read_json(self.directory / "state.json")
+        daily, one_shot = unit(self.main_unit), unit(self.one_shot)
+        evaluating = not is_idle(self.service)
+        deadline = elapse(one_shot)
+        if deadline is None and not evaluating:
+            deadline = elapse(daily)  # a lost one-shot timer is recovered then
+        usage, request = state.get("usage", {}), state.get("last_request", {})
+        session, weekly = usage.get("session", {}), usage.get("weekly", {})
+        status, reason = request.get("status"), state.get("reason", "")
+        requesting = evaluating and status == "started"
+        read_at = usage.get("read_at")
+        results = {
+            "confirmed": "Success · Confirmed",
+            "unconfirmed": "Success · Unconfirmed",
+            "failed": "Failed",
+            "started": "In progress" if requesting else "Status unknown",
+        }
+        at = request.get("at")
+        valid = at and not (request.get("wrong_clock") or from_wrong_clock(at))
+        hold = margin(at + WINDOW) if valid and status == "unconfirmed" else None
+        reset = None if session.get("provisional") else session.get("resets_at")
+        week = settled(weekly.get("percent"), weekly.get("resets_at"), read_at, WEEK)
+        error = None
+        if "usage unavailable" in reason:
+            error = reason.partition("usage unavailable: ")[2]
+        return View(
+            enabled=daily.get("UnitFileState") == "enabled",
+            running=evaluating or deadline is not None,
+            requesting=requesting,
+            deadline=deadline,
+            read_at=read_at,
+            error=error,
+            session=(session.get("percent"), reset),
+            weekly=(weekly.get("percent"), week),
+            block=self.block(reason, reset, week, at + RETRY_AFTER if valid else None),
+            last=(at, results.get(status, "Status unknown")),
+            window_open=reset is not None,
+            hold_until=hold,
+            wrong_clock=bool(at) and not valid,
+            failed="internal error" in reason,
+            records={"evaluated_at": state.get("evaluated_at", 0), "request": request},
+        )
+
+    @staticmethod
+    def block(reason, reset, weekly_reset, retry_at):
+        """Translate the decision that claude-window recorded."""
+        active = (WAITING, margin(reset)) if reset else (UNCONFIRMED, None)
+        blocks = {
+            "internal error": (RETRY, None),
+            "usage unavailable": (NO_QUOTA, retry_at),
+            "weekly limit reached": (WEEKLY, margin(weekly_reset)),
+            "window active": active,
+            "window ending": active,
+            "new window confirmed": active,
+            "request unconfirmed": (UNCONFIRMED, None),
+            "backing off": (RETRY, retry_at),
+            "outside sending hours": (CLOSED, None),
+        }
+        for text, block in blocks.items():
+            if text in reason:
+                return block
+        return (UNKNOWN, None) if reason else (None, None)
+
+    def request_since(self, before, after, started, _reply):
+        """Return (what this refresh sent, its token counts), if the records prove it."""
+        old, new = before.records["request"], after.records["request"]
+        if after.records["evaluated_at"] < started:
+            return "unknown", {}
+        if new.get("at", 0) >= started:
+            status = {"confirmed": "succeeded", "unconfirmed": "succeeded"}
+            status = status | {"failed": "failed"}
+            return status.get(new.get("status"), "unknown"), claude_tokens(new)
+        if new.get("at") == old.get("at") and old.get("status") != "started":
+            return "none", {}
+        return "unknown", {}
+
+
+class Codex(Scheduler):
+    name, package = "Codex", "opencode-window-shadow"
+    main_unit = "opencode-window-scheduler.service"
+    request_unit = "codex-window-ping.service"
+    links = ("opencode-window-shadow.service", f"{main_unit}.d/95-server-quota.conf")
+    log_units = (main_unit, request_unit)
+    timeout = 210  # its own refresh gives up after 195 s
+
+    def command(self, action, timeout):
+        result = call(
+            [str(HOME / ".local/bin/opencode-window-shadow"), action, "--json"], timeout
+        )
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            detail = result.stderr.strip() or f"exit code {result.returncode}"
+            raise Failed(detail) from None
+
+    def phase(self):
+        return read_json(RUNTIME / "opencode-window-scheduler/status.json").get("phase")
+
+    def armed(self):
+        return True  # the resident process keeps its own deadline
+
+    def settle(self):
+        wait_until(lambda: self.phase() == "waiting", self.timeout, "first evaluation")
+
+    def stop(self):
+        # "evaluating" may lead to a request. A new evaluation reads the quota for
+        # a second or so first, so stopping right after "waiting" is safe.
+        def quiet():
+            waiting = self.phase() == "waiting" or not is_active(self.main_unit)
+            return waiting and is_idle(self.request_unit)
+
+        wait_until(quiet, self.timeout, "evaluation")
+        stop(self.main_unit)
+
+    def evaluate(self):
+        return self.command("refresh", self.timeout)
+
+    def view(self):
+        reply = self.command("status", 30)
+        scheduler, quota = reply["scheduler"], reply["quota"]
+        service = unit(self.main_unit)
+        running = service.get("ActiveState") == "active"
+        phase, kind = scheduler.get("phase"), scheduler.get("decision")
+        deadline = timestamp(scheduler.get("next_evaluation"))
+        if not running or phase != "waiting":
+            deadline = None
+        history = read_json(HOME / ".cache/codex-ping-tests/adaptive-state.json")
+        saved = read_json(HOME / ".cache/opencode-window-shadow/production.json")
+        attempt = history.get("last_attempt", 0)
+        rejected = attempt and attempt == saved.get("ignored_attempt")
+        success = history.get("last_success", 0)
+        requesting = running and phase == "request"
+        if success >= attempt:
+            result = "Success"
+        else:
+            result = "In progress" if requesting else "Status unknown"
+        five, week = quota.get("five_hour", {}), quota.get("weekly", {})
+        read_at = timestamp(quota.get("last_success_at"))
+        session, weekly = (
+            (used, settled(used, timestamp(window.get("reset")), read_at, length))
+            for window, length in ((five, WINDOW), (week, WEEK))
+            for used in [window.get("used_percent")]
+        )
+        return View(
+            enabled=service.get("UnitFileState") == "enabled",
+            running=running,
+            requesting=requesting,
+            deadline=deadline,
+            read_at=read_at,
+            error=quota.get("error") or scheduler.get("quota_error"),
+            session=session,
+            weekly=weekly,
+            block=self.block(kind, session[1], weekly[1], deadline),
+            last=(attempt or None, result),
+            wrong_clock=bool(rejected) or from_wrong_clock(attempt),
+            window_open=session[1] is not None,
+            failed=kind == "quota_unavailable",
+            records={"attempt": attempt, "success": success},
+        )
+
+    @staticmethod
+    def block(kind, reset, weekly_reset, deadline):
+        """Translate the decision that the Codex scheduler reported."""
+        active = (WAITING, margin(reset)) if reset else (UNCONFIRMED, None)
+        return {
+            None: (None, None),
+            "quota_unavailable": (NO_QUOTA, deadline),
+            "active": active,
+            "window_ending": active,
+            "weekly_reset_buffer": (WAITING, None),
+            "weekly_exhausted": (WEEKLY, margin(weekly_reset)),
+            "request_backoff": (RETRY, None),
+            "request_unconfirmed": (UNCONFIRMED, None),
+            "outside_active_hours": (CLOSED, None),
+        }.get(kind, (UNKNOWN, None))
+
+    def request_since(self, before, after, started, reply):
+        """Return (what this refresh sent, its token counts), if the records prove it."""
+        event = (reply or {}).get("scheduler", {}).get("event")
+        old, new = before.records, after.records
+        if event == "refresh" and new["attempt"] == old["attempt"]:
+            return "none", {}
+        if (
+            event == "request_succeeded"
+            and started <= new["attempt"] <= new["success"]
+            and new["attempt"] != old["attempt"]
+        ):
+            return "succeeded", codex_tokens(started)
+        # "request_possibly_accepted" is the scheduler's own word for not knowing.
+        return "unknown", {}
+
+
+# Token counts, as {"input", "cache read", "cache write", "output"}
+
+
+def claude_tokens(request):
+    # Claude's input_tokens never includes cached tokens.
+    tokens = request.get("tokens") or {}
+    return {
+        "input": tokens.get("input_tokens"),
+        "cache read": tokens.get("cache_read_input_tokens"),
+        "cache write": tokens.get("cache_creation_input_tokens"),
+        "output": tokens.get("output_tokens"),
+    }
+
+
+def codex_step(tokens):
+    """Split one OpenCode step without counting cached tokens twice."""
+    cache = tokens.get("cache") or {}
+    read, write = cache.get("read") or 0, cache.get("write") or 0
+    fresh, output = tokens.get("input") or 0, tokens.get("output") or 0
+    total, reasoning = tokens.get("total"), tokens.get("reasoning") or 0
+    # The step's own total shows what its input and output counts include.
+    if total is not None:
+        for extra in (0, reasoning):
+            if total == fresh + output + extra + read + write:
+                output += extra
+                break
+            if total == fresh + output + extra:
+                fresh, output = fresh - read - write, output + extra
+                break
+        else:
+            return None
+    return {"input": fresh, "cache read": read, "cache write": write, "output": output}
+
+
+def codex_tokens(started):
+    """Read the log that the request written since a time left behind."""
+    logs = (HOME / ".cache/codex-ping-tests").glob("adaptive-*.jsonl")
+    logs = [path for path in logs if path.stat().st_mtime >= started]
+    counts = {}
+    if len(logs) != 1:
+        return counts
+    for line in logs[0].read_text().splitlines():
+        try:
+            event = json.loads(line)
+            if event["type"] != "step_finish":
+                continue
+            step = codex_step(event["part"]["tokens"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if step is None:
+            return {}
+        counts = {name: counts.get(name, 0) + step[name] for name in step}
+    return counts
+
+
+def show_tokens(counts):
+    parts = [f"{count:,} {name}" for name, count in counts.items() if count]
+    if not parts:
+        return "not reported"
+    return f"{sum(filter(None, counts.values())):,} ({' / '.join(parts)})"
+
+
+SCHEDULERS = {"claude": Claude(), "codex": Codex()}
+
+
+# Output
+
+
+def span(seconds):
+    if seconds < 60:
+        return f"{max(0, int(seconds))}s"
+    minutes = int(seconds) // 60
+    days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+    if days:
+        return f"{days}d {hours}h"
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m"
+
+
+def when(value):
+    if not value:
+        return "Unavailable"
+    moment = datetime.fromtimestamp(value, TZ)
+    days = (moment.date() - datetime.fromtimestamp(clock(), TZ).date()).days
+    day = {-1: "Yesterday", 0: "Today", 1: "Tomorrow"}.get(days, f"{moment:%b %d}")
+    return f"{day} {moment:%H:%M:%S}"
+
+
+def use_color():
+    return (
+        sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.environ.get("TERM") != "dumb"
+    )
+
+
+def show_left(used):
+    """Return the percentage left, padded, with a color that is only visual."""
+    if used is None:
+        return f"{'Unknown':<10}"
+    left = max(0, 100 - used)
+    text = f"{f'{left:g}% left':<10}"
+    if not use_color():
+        return text
+    code = "32" if left >= 50 else "33" if left >= 20 else "31" if left else "1;31"
+    return f"\x1b[{code}m{text.rstrip()}\x1b[0m{text[len(text.rstrip()) :]}"
+
+
+def rows(scheduler, view, failed=False):
+    """Return the five lines of one scheduler as (kind, cells) to be aligned."""
+    now, name = clock(), scheduler.name
+    if isinstance(view, Exception):
+        lines = [("head", "✗", name, "Error", f"Status unavailable: {describe(view)}")]
+        for label in ("5-hour", "Weekly"):
+            lines.append(("quota", label, show_left(None), "Unavailable", ""))
+        lines.append(("time", "Next", "Unavailable", UNKNOWN))
+        lines.append(("time", "Last", "Unavailable", ""))
+        return lines
+
+    stopped = view.enabled and not view.running
+    stale = failed or view.is_stale(now, scheduler.timeout)
+    symbol = "✗" if stopped else "○" if not view.enabled else "▲" if stale else "●"
+    enabled = "Enabled" if view.enabled else "Disabled"
+    synced = (
+        f"Synced {span(now - view.read_at)} ago" if view.read_at else "Never synced"
+    )
+    if from_wrong_clock(view.read_at):
+        synced = "Sync time unknown"
+    lines = [
+        (
+            "head",
+            symbol,
+            name,
+            enabled + " · Stopped" * stopped,
+            synced + " · Stale" * stale,
+        )
+    ]
+    for label, (used, reset) in (("5-hour", view.session), ("Weekly", view.weekly)):
+        left = ""
+        if reset:
+            left = f"({span(reset - now)})" if reset > now else "(passed)"
+        # A reading that shows no reset, a provisional one, or a five-hour window
+        # that was already over when it was taken.
+        idle = (
+            used is not None
+            and view.read_at
+            and (not reset or (label == "5-hour" and reset <= view.read_at))
+        )
+        if idle:
+            lines.append(("idle", label, show_left(used)))
+        else:
+            lines.append(("quota", label, show_left(used), when(reset), left))
+    lines.append(("time", "Next", when(view.deadline), view.state(now)))
+    at, result = view.last
+    if view.wrong_clock:
+        lines.append(("time", "Last", "Time unknown", f"{result} · Clock was wrong"))
+    else:
+        lines.append(("time", "Last", when(at) if at else "None", result if at else ""))
+    return lines
+
+
+def hourly_row():
+    info = unit(HOURLY)
+    enabled, active = info.get("UnitFileState") == "enabled", elapse(info) is not None
+    label = ("Enabled" if enabled else "Disabled") + " · Stopped" * (
+        enabled and info.get("ActiveState") != "active"
+    )
+    return label, f"Next {when(elapse(info))}" if active else ""
+
+
+def layout(blocks):
+    """Align the columns across all schedulers."""
+    lines = [line for block in blocks for line in block]
+    label = max([10, *(len(line[3]) for line in lines if line[0] == "head")])
+    resets = max([0, *(len(line[3]) for line in lines if line[0] == "quota")])
+    times = max([0, *(len(line[2]) for line in lines if line[0] == "time")])
+    texts = []
+    for block in blocks:
+        text = []
+        for kind, *cells in block:
+            if kind == "head":
+                symbol, name, enabled, synced = cells
+                line = f"{symbol} {name:<8} {enabled:<{label}} {synced}"
+            elif kind == "idle":
+                name, left = cells
+                line = f"  {name:<8} {left} No active window"
+            elif kind == "quota":
+                name, left, reset, remaining = cells
+                line = f"  {name:<8} {left} resets {reset:<{resets}}  {remaining}"
+            else:
+                name, moment, note = cells
+                line = f"  {name:<8} {moment:<{times}}   {note}"
+            text.append(line.rstrip())
+        texts.append("\n".join(text))
+    return texts
+
+
+def describe(error):
+    return str(error) if isinstance(error, Failed) else repr(error)
+
+
+def query_error(detail):
+    if "timed out" in detail.lower():
+        return "Quota query timed out"
+    return f"Quota query failed: {detail}" if detail else "Quota query failed"
+
+
+def ended_windows(before, after):
+    """Name the recorded windows that a newer reading shows as over, early or not."""
+    if after.error is not None or not before.read_at or not after.read_at:
+        return []
+    if after.read_at <= before.read_at:
+        return []
+    names = []
+    for name, (_, old), (used, new) in (
+        ("5-hour", before.session, after.session),
+        ("weekly", before.weekly, after.weekly),
+    ):
+        if (
+            old
+            and used is not None
+            and before.read_at < old
+            and (not new or new > old + 60)
+        ):
+            names.append(name)
+    return names
+
+
+def report(before, after, error, outcome):
+    """Return (lines that say what a refresh did, whether anything happened)."""
+    sent, tokens = outcome
+    requests = {
+        "none": "No request sent",
+        "succeeded": "Request succeeded",
+        "failed": "Request failed",
+        "unknown": "Request status unknown",
+    }
+    moved = before.deadline != after.deadline
+    resets = [] if error else ended_windows(before, after)
+    happened = bool(error or resets or moved or sent != "none")
+    unchanged = "Schedule unchanged" if after.deadline else "Schedule unavailable"
+    notes, lines = [], []
+    if error:
+        lines.append(f"ERROR · {error}")
+        if after.read_at and after.read_at == before.read_at:
+            notes.append("Keeping last known quota")
+        elif not after.read_at:
+            notes.append("No quota reading available")
+        if not moved:
+            notes.append(unchanged)
+        if sent != "none":
+            notes.append(requests[sent])
+        lines += [" · ".join(notes)] if notes else []
+    else:
+        if resets:
+            notes.append(f"Reset detected ({', '.join(resets)})")
+        notes += [] if moved else [unchanged]
+        notes.append(requests[sent])
+        lines.append(" · ".join(["OK   ", *notes]))
+    if sent == "succeeded" or any(tokens.values()):
+        lines.append(f"Tokens: {show_tokens(tokens)}")
+    if moved:
+        lines.append(
+            f"Next: {when(before.deadline)} → {when(after.deadline)}  "
+            f"{after.state(clock())}"
+        )
+    return lines, happened
+
+
+# Commands
+
+
+def each(names, action):
+    """Run an action for every scheduler at once; return results or exceptions."""
+
+    def attempt(name):
+        try:
+            return action(SCHEDULERS[name])
+        except Exception as error:  # noqa: BLE001 - one side must not stop the other
+            return error
+
+    with ThreadPoolExecutor() as pool:
+        return list(pool.map(attempt, names))
+
+
+def exclusive(scheduler):
+    # Keeps a refresh from re-arming a scheduler that is being turned off.
+    path = RUNTIME / f"quota-{scheduler.name.lower()}.lock"
+    return locked(path, scheduler.timeout, "another quota command")
+
+
+def switch(names, method):
+    def action(scheduler):
+        with exclusive(scheduler):
+            return getattr(scheduler, method)()
+
+    results = each(names, action)
+    for name, result in zip(names, results, strict=True):
+        failed = isinstance(result, Exception)
+        text = f"FAILED: {describe(result)}" if failed else result
+        print(f"{SCHEDULERS[name].name:<9} {text}")
+    print()
+    return not any(isinstance(result, Exception) for result in results)
+
+
+def refresh_one(scheduler):
+    """Refresh one scheduler; return (report lines, whether it worked, notable)."""
+    with exclusive(scheduler):
+        state = scheduler.state()
+        if state == "off":
+            return ["OFF   · Skipped"], True, False
+        if state == "partial":
+            hint = f"run `quota on {scheduler.name.lower()}`"
+            return [f"ERROR · Only partly on, skipped; {hint}"], False, True
+        before, started = scheduler.view(), clock()
+        if before.reusable(started):
+            age = span(started - before.read_at)
+            line = f"OK    · Reused reading from {age} ago · No request sent"
+            return [line], True, False
+        error, reply, began = None, None, time.clock_gettime(time.CLOCK_BOOTTIME)
+        try:
+            reply = scheduler.evaluate()
+        except Failed as failure:
+            error = f"Refresh failed: {failure}"
+            if str(failure).startswith("timed out"):
+                error = f"Refresh {failure}"
+        # When this began, in terms of a clock that may have been corrected since.
+        started = clock() - (time.clock_gettime(time.CLOCK_BOOTTIME) - began)
+        after = scheduler.view()
+        if error is None and after.error is not None:
+            error = query_error(after.error)
+        outcome = scheduler.request_since(before, after, started, reply)
+        lines, happened = report(before, after, error, outcome)
+        return lines, error is None, happened
+
+
+def refresh(names, everything):
+    """Refresh, say what happened, and return the names that failed."""
+    failed, printed = set(), False
+    for name, result in zip(names, each(names, refresh_one), strict=True):
+        if isinstance(result, Exception):
+            lines = [f"ERROR · {describe(result)}", "Request status unknown"]
+            result = lines, False, True
+        lines, worked, notable = result
+        if not worked:
+            failed.add(name)
+        if not (notable or everything):
+            continue
+        printed = True
+        print(f"{SCHEDULERS[name].name:<9} {lines[0]}")
+        for line in lines[1:]:
+            print(f"{'':<9} {line}")
+    if printed:
+        print()
+    return failed
+
+
+def status(names, failed=()):
+    views = each(names, lambda scheduler: scheduler.view())
+    ok = not any(isinstance(view, Exception) for view in views)
+    blocks = [
+        rows(SCHEDULERS[name], view, name in failed)
+        for name, view in zip(names, views, strict=True)
+    ]
+    for text in layout(blocks):
+        print(text)
+        print()
+    try:
+        label, following = hourly_row()
+    except Failed as error:
+        label, following, ok = "Error", describe(error), False
+    print(f"Hourly refresh  {label:<10} {following}".rstrip())
+    return ok
+
+
+def log(names):
+    units = [f"--unit={name}" for key in names for name in SCHEDULERS[key].log_units]
+    command = ["journalctl", "--user", "--since=today", "--no-pager", *units]
+    return subprocess.run(command, check=False).returncode == 0
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="`quota`, `quota status` and `quota refresh` are the same and accept"
+        " claude or codex. `quota --cached` only shows the saved state.",
+    )
+    actions = {
+        "status": "refresh, then show the status (default)",
+        "refresh": "the same as status",
+        "log": "show today's journal",
+        "on": "enable and start",
+        "off": "disable and stop, after any request in progress",
+    }
+    commands = parser.add_subparsers(dest="action", metavar="command")
+    for action, text in actions.items():
+        command = commands.add_parser(action, help=text, description=text)
+        command.add_argument(
+            "scheduler", nargs="?", choices=SCHEDULERS, help="default: both"
+        )
+        if action in ("status", "refresh"):
+            command.add_argument(
+                "--cached",
+                action="store_true",
+                help="saved state only: no network, model calls or schedule changes",
+            )
+            command.add_argument(
+                "--report",
+                action="store_true",
+                help="print a result line per service even if nothing happened",
+            )
+    arguments = list(sys.argv[1:] if arguments is None else arguments)
+    if not {*actions, "-h", "--help"} & set(arguments):
+        arguments.insert(0, "status")
+    options = parser.parse_args(arguments)
+    only = getattr(options, "scheduler", None)
+    names = [only] if only else list(SCHEDULERS)
+    if options.action == "log":
+        return 0 if log(names) else 1
+    ok, failed = True, set()
+    if options.action in ("on", "off"):
+        ok = switch(names, options.action)
+    elif not options.cached:
+        failed = refresh(names, options.report)
+    sys.stdout.flush()
+    return 0 if status(names, failed) and ok and not failed else 1
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # allow `quota | head`
+    sys.exit(main())
