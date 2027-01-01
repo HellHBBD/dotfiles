@@ -20,6 +20,13 @@ I decide and set the scope; you execute autonomously; I review the verified resu
 - Install third-party skills, plugins, or MCP servers only when I approved that component and version. Review and pin it first; never launch one with `npx`, `latest`, or an upstream install script.
 - When a permission rule or `~/.claude/hooks/command-guard.py` blocks an action, use the form it suggests or report it. Do not look for another route.
 
+# Tool output
+
+- Print only what the task needs: quiet flags, targeted searches, line ranges.
+- For verbose builds and tests, save the full log outside the repository and read the summary and failures. Keep the command's own exit code.
+- Never filter output in a way that hides errors, warnings, or failed checks.
+- Do not re-read unchanged files or logs unless you need to verify them again.
+
 # Heavy commands
 
 Run finite jobs that use much CPU, memory, or I/O (builds, tests, conversion, indexing, whole-tree scans) as:
