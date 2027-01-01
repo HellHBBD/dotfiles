@@ -28,6 +28,7 @@ TZ = ZoneInfo("Asia/Taipei")
 RETRY = 1800
 BUFFER = QUOTA["BUFFER"]
 WINDOW = 300 * 60
+WEEK = 7 * 86400
 PERMIT_TTL = 20
 # An unused window whose reset is this close to a full one has not started.
 PROVISIONAL = 60
@@ -83,8 +84,33 @@ def remaining(mark, now, seconds):
     return max(0, seconds - age)
 
 
-def not_started(window, read_at):
-    return window["used"] == 0 and abs(window["reset"] - read_at - WINDOW) <= PROVISIONAL
+def not_started(window, read_at, length=WINDOW):
+    return window["used"] == 0 and abs(window["reset"] - read_at - length) <= PROVISIONAL
+
+
+def weekly_window(week, read_at):
+    """Return "started", "not_started" or "unknown"."""
+    if not week:
+        return "unknown"
+    if not_started(week, read_at, WEEK):
+        return "not_started"
+    return "started" if week["reset"] > read_at else "unknown"
+
+
+def weekly_start_due(state, weekly, at):
+    """Record what a reading shows; return whether a request should start the week.
+
+    A request that succeeded is not repeated for the same reset. Only a reading of
+    the started window, or the end of that week, makes another one possible.
+    """
+    if weekly == "not_started":
+        state["weekly_unstarted"] = True
+    else:
+        state.pop("weekly_unstarted", None)
+    sent = state.get("weekly_sent", 0)
+    if weekly == "started" or not at - WEEK < sent <= at + FUTURE:
+        state.pop("weekly_sent", None)
+    return weekly == "not_started" and "weekly_sent" not in state
 
 
 def correlate(snapshot, history):
@@ -115,7 +141,8 @@ def policy(state, history, record, now):
     """Return (decision, next evaluation, earliest request).
 
     A request is due unless a window is known to be active: an early reset must be
-    noticed, and an unnecessary request is harmless.
+    noticed, and an unnecessary request is harmless. A weekly window that has not
+    started needs one too, even while a five-hour window is active.
     """
     at = now["at"]
     sent, success = attempt_times(state, history, now)
@@ -128,15 +155,19 @@ def policy(state, history, record, now):
     wait = max(remaining(state.get("attempt"), now, RETRY),
                min(RETRY, max(0, sent + RETRY - at)) if sent else 0)
 
+    weekly_check = weekly_kind = None
+
     def later(kind, target, earliest=None):
+        if weekly_check and active_due(weekly_check) < active_due(max(target, at + 1)):
+            kind, target, earliest = weekly_kind, weekly_check, active_due(weekly_check)
         return kind, min(active_due(max(target, at + 1)), opening_after(at)), earliest
 
     snap = record.get("last_success")
     age, stale = elapsed(snap, now) if snap else (None, True)
     readable = not (record.get("error") or stale or age >= PERMIT_TTL)
     blocked = state.get("weekly_block", 0)
-    if readable:
-        week = snap["weekly"]
+    week = snap.get("weekly") if snap else None
+    if readable and week:
         if week["used"] >= 100 and week["reset"] > at:
             state["weekly_block"] = blocked = week["reset"]
         elif blocked > at:
@@ -147,11 +178,21 @@ def policy(state, history, record, now):
         return later("weekly_reset_buffer", blocked + BUFFER)
     state.pop("weekly_block", None)
 
+    weekly = weekly_window(week, snap["at"]) if snap else "unknown"
+    start_week = weekly_start_due(state, weekly if readable else "unknown", at)
+    if start_week and wait:
+        weekly_check = at + wait
+        weekly_kind = "request_backoff" if success < sent else "weekly_reset"
+    elif weekly == "started" and week["reset"] + BUFFER > at:
+        weekly_check, weekly_kind = max(week["reset"] + BUFFER, at + wait), "weekly_reset"
+
     if readable:
         five = snap["five_hour"]
         reset = five["reset"]
         if reset > at and not not_started(five, snap["at"]):
             state["established"] = reset
+            if start_week and not wait and active_due(at) == at:
+                return "eligible", at, at
             return later("active", reset + BUFFER, active_due(reset + BUFFER))
         if reset <= at < reset + BUFFER:
             return later("window_ending", reset + BUFFER, active_due(reset + BUFFER))
@@ -267,7 +308,11 @@ def run_request(state, history, persist, now, start=systemctl):
     if (rc == 0 and after["last_attempt"] != history["last_attempt"]
             and after["last_success"] >= after["last_attempt"]
             and after["last_success"] != history["last_success"]):
-        state["established"] = after["last_attempt"] + WINDOW
+        # A request that only started the week leaves the five-hour window as it is.
+        if state.get("established", 0) <= now["at"]:
+            state["established"] = after["last_attempt"] + WINDOW
+        if state.pop("weekly_unstarted", False):
+            state["weekly_sent"] = after["last_attempt"]
         return "succeeded"
     return "possibly_accepted"
 
@@ -312,6 +357,9 @@ def serve():
                          "request_retry_not_before": fmt(now["at"] + wait) if wait else None}
                 write(RUNTIME / "status.json", view)
                 print(f"NEXT: {fmt(due)} ({kind}, {event})")
+                if state.get("weekly_unstarted") and state.get("weekly_sent"):
+                    print("WEEKLY: start not confirmed yet; not repeating the request"
+                          f" sent at {fmt(state['weekly_sent'])}")
                 if client:
                     with client:
                         try:

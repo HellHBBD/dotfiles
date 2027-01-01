@@ -353,6 +353,197 @@ class WrongClockTests(unittest.TestCase):
             self.assertLessEqual({key for key in env if env[key] != before.get(key)}, added)
 
 
+class WeeklyTests(unittest.TestCase):
+    """A small server and scheduler: the real policy and run_request, a fake clock."""
+
+    def setUp(self):
+        self.state, self.sent, self.log = {}, [], []
+        self.history = {"last_attempt": jan(6), "last_success": jan(6, 0, 8)}
+        self.five, self.week = (jan(11), 9), (jan(10, 4, 30), 40)  # (reset, used); None: not started
+        self.outcome, self.lagging, self.record = "ok", False, None
+        folder = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        self.addCleanup(folder.cleanup)
+        for name, value in (("RUNTIME", Path(folder.name)), ("ADAPTIVE", Path(folder.name) / "adaptive.json")):
+            patcher = patch.object(P, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def now(self, at):
+        return stamp(at, uptime=at - jan(0))
+
+    def reading(self, at):
+        def window(value, length):
+            reset, used = value or (at + length, 0)
+            return {"used": used, "reset": reset}
+
+        if self.five and self.five[0] <= at:
+            self.five = None
+        if self.week and self.week[0] <= at:
+            self.week = None
+        return {"last_success": self.now(at) | {"five_hour": window(self.five, P.WINDOW),
+                                               "weekly": window(self.week, P.WEEK)}}
+
+    def evaluate(self, at):
+        """Like serve(): evaluate, and evaluate again after a request."""
+        for moment in (at, at + 10):
+            now = self.now(moment)
+            record = self.record or self.reading(moment)
+            kind, due, _ = P.policy(self.state, self.history, record, now)
+            if kind != "eligible":
+                self.log.append((kind, due))
+                return kind, due
+
+            def start(*args, at=moment, **kwargs):
+                attempt = {"last_attempt": at + 0.1}
+                if self.outcome == "ok":
+                    attempt["last_success"] = at + 8
+                    self.five = self.five or (at + 5 + P.WINDOW, 0)
+                    if not self.lagging:
+                        self.week = self.week or (at + 5 + P.WEEK, 0)
+                P.write(P.ADAPTIVE, self.history | attempt)
+                return int(self.outcome != "ok")
+
+            self.sent.append(moment)
+            with patch.object(P, "clock", return_value=now):
+                P.run_request(self.state, self.history, lambda: None, now, start)
+            self.history = P.read_history()
+        self.fail("sent twice in a row")
+
+    def run_until(self, start, end):
+        """Follow the armed deadlines and the hourly refresh; restart in between."""
+        at = start
+        while at <= end:
+            _, due = self.evaluate(at)
+            self.assertGreater(due, at)
+            self.state = json.loads(json.dumps(self.state))
+            hourly = at - at % 3600 + 2100
+            hourly += 3600 * (hourly <= at)
+            while not 6 <= datetime.fromtimestamp(hourly, P.TZ).hour <= 22:
+                hourly += 3600
+            at = min(due, hourly)
+
+    def test_weekly_reset_during_an_active_window(self):
+        self.assertEqual(self.evaluate(jan(6, 35)), ("weekly_reset", jan(10, 5)))
+        self.run_until(jan(6, 35), jan(11))
+        self.assertEqual(self.sent, [jan(10, 5)])
+        self.assertEqual(self.log[-1], ("active", jan(11, 0, 30)))
+        self.assertEqual(self.state["established"], jan(11))
+        self.run_until(jan(11, 0, 30), jan(15))
+        self.assertEqual(self.sent, [jan(10, 5), jan(11, 0, 30)])
+        self.assertNotIn("weekly_sent", self.state)
+
+    def test_early_weekly_reset_found_by_the_hourly_reading(self):
+        self.week = (jan(12, day=9), 40)
+        self.assertEqual(self.evaluate(jan(7, 35)), ("active", jan(11, 0, 30)))
+        self.week = None
+        self.run_until(jan(8, 35), jan(11))
+        self.assertEqual(self.sent, [jan(8, 35)])
+        self.assertEqual(self.log[-1], ("active", jan(11, 0, 30)))
+
+    def test_both_windows_reset_together(self):
+        self.five = (jan(10, 4, 30), 9)
+        self.run_until(jan(9, 35), jan(15))
+        self.assertEqual(self.sent, [jan(10, 5)])
+
+    def test_started_week_at_zero_percent(self):
+        self.week = (jan(6, 0, 5, day=13), 0)
+        self.run_until(jan(6, 35), jan(11))
+        self.assertEqual(self.sent, [])
+        now = self.now(jan(7))
+        for offset, sends in ((0, True), (-60, True), (60, True), (-61, False), (61, False)):
+            self.week = (now["at"] + P.WEEK + offset, 0)
+            kind = P.policy({}, self.history, self.reading(now["at"]), now)[0]
+            self.assertEqual(kind == "eligible", sends, offset)
+        self.week = (now["at"] + P.WEEK, 1)
+        self.assertEqual(P.policy({}, self.history, self.reading(now["at"]), now)[0], "active")
+
+    def test_unknown_week_never_triggers(self):
+        at = jan(7)
+        good = self.reading(at)["last_success"]
+        old = self.reading(at)["last_success"] | self.now(at - 60)
+        ahead = self.reading(at)["last_success"] | {"at": at + 28800}
+        unstarted = {"weekly": {"used": 0, "reset": at + P.WEEK}}
+        for last, extra in (
+            ({key: value for key, value in good.items() if key != "weekly"}, {}),
+            (good | {"weekly": {"used": 40, "reset": at - 60}}, {}),  # passed, not replaced
+            (good | unstarted, {"error": "x"}),
+            (old | unstarted, {}),
+            (ahead | unstarted, {}),
+        ):
+            state = {"established": jan(11)}
+            kind, due, _ = P.policy(state, self.history, {"last_success": last} | extra, self.now(at))
+            self.assertIn(kind, ("active", "quota_unavailable"))
+            self.assertEqual(due, jan(11, 0, 30))
+        # The five-hour rule still works without it.
+        last = good | {"five_hour": {"used": 0, "reset": at + P.WINDOW}}
+        del last["weekly"]
+        self.assertEqual(P.policy({}, self.history, {"last_success": last}, self.now(at))[0], "eligible")
+
+    def test_weekly_reset_at_night(self):
+        self.five, self.week = (jan(3), 9), (jan(1), 40)
+        self.history = {"last_attempt": jan(22, day=5), "last_success": jan(22, 0, 8, day=5)}
+        self.assertEqual(self.evaluate(jan(22, 35, day=5))[1], jan(6))
+        self.run_until(jan(6), jan(10))
+        self.assertEqual(self.sent, [jan(6)])
+        # Still active at 06:00, and one request at any hour outside is refused.
+        self.setUp()
+        self.five, self.week = (jan(8), 9), (jan(5), 40)
+        self.history = {"last_attempt": jan(3), "last_success": jan(3, 0, 8)}
+        self.assertEqual(self.evaluate(jan(5, 30))[1], jan(6))
+        self.run_until(jan(6), jan(7, 59))
+        self.assertEqual((self.sent, self.log[-1]), ([jan(6)], ("active", jan(8, 0, 30))))
+
+    def test_weekly_reset_within_thirty_minutes_of_a_request(self):
+        self.five = (jan(15), 1)
+        self.history = {"last_attempt": jan(9, 55), "last_success": jan(9, 55, 8)}
+        self.assertEqual(self.evaluate(jan(10)), ("weekly_reset", jan(10, 25)))
+        self.assertEqual(self.evaluate(jan(10, 5)), ("weekly_reset", jan(10, 25)))
+        self.run_until(jan(10, 25), jan(14))
+        self.assertEqual(self.sent, [jan(10, 25)])
+
+    def test_failed_request_keeps_the_retry_policy(self):
+        self.outcome = "failed"
+        kind, due = self.evaluate(jan(10, 5))
+        self.assertEqual((kind, round(due)), ("request_backoff", jan(10, 35)))
+        self.assertNotIn("weekly_sent", self.state)
+        self.assertEqual(self.evaluate(jan(10, 20))[0], "request_backoff")
+        self.outcome = "ok"
+        self.assertEqual(self.evaluate(due + 1), ("active", jan(11, 0, 30)))
+        self.assertEqual(self.sent, [jan(10, 5), due + 1])
+
+    def test_no_repeat_while_the_week_still_looks_unstarted(self):
+        self.lagging = True
+        self.run_until(jan(9, 35), jan(11))
+        self.assertEqual(self.sent, [jan(10, 5)])
+        self.assertTrue(self.state["weekly_sent"] and self.state["weekly_unstarted"])
+        # The five-hour rule goes on; the week alone adds nothing.
+        self.run_until(jan(11, 0, 30), jan(15, 50))
+        self.assertEqual(self.sent, [jan(10, 5), jan(11, 0, 30)])
+        # Seen started, then reset again: a new week.
+        self.week = (jan(10, 5, 5, day=13), 1)
+        self.evaluate(jan(15, 55))
+        self.week = None
+        self.evaluate(jan(15, 56))
+        self.assertEqual(len(self.sent), 3)
+
+    def test_wrong_clock_does_not_suppress_a_week(self):
+        self.week = None
+        self.state["weekly_sent"] = jan(18)
+        self.evaluate(jan(10))
+        self.assertEqual(self.sent, [jan(10)])
+
+    def test_unreadable_quota_after_a_weekly_request(self):
+        now = self.now(jan(10, 5))
+        self.assertEqual(P.policy(self.state, self.history, self.reading(now["at"]), now)[0], "eligible")
+        self.evaluate(jan(10, 5))
+        self.record = {"error": "x"}
+        self.assertEqual(self.evaluate(jan(10, 6)), ("quota_unavailable", jan(11, 0, 30)))
+
+
+def jan(hour, minute=0, second=0, day=6):
+    return datetime(2027, 1, day, hour, minute, second, tzinfo=P.TZ).timestamp()
+
+
 class IntegrationTests(unittest.TestCase):
     def test_replay_of_2026_12_28(self):
         def day(hour, minute, second=0):
@@ -469,6 +660,25 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(result["next_evaluation"], P.fmt(second + 30))
                 self.assertEqual([a[0] for a in armed], [first + 30, second + 30])
                 self.assertAlmostEqual(armed[0][1] - armed[1][1], 7200, delta=1)
+
+    def test_unconfirmed_weekly_start_is_logged_and_not_repeated(self):
+        now = stamp(ts(13, year=2030))
+        record = snapshot(now, 9, ts(16, year=2030), weekly=0, weekly_reset=now["at"] + P.WEEK)
+
+        class W(P.Wakeup):
+            def wait(self):
+                raise EOFError
+
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
+            path = Path(tmp)
+            P.write(path / "adaptive.json", {"last_success": 0, "last_attempt": 0})
+            P.write(path / "production.json", {"weekly_sent": now["at"] - 3600})
+            with patch.multiple(P, RUNTIME=path, CACHE=path, ADAPTIVE=path / "adaptive.json", Wakeup=W,
+                                observe=lambda: record, clock=lambda: now), \
+                    patch.object(P, "run_request") as request, self.assertRaises(EOFError):
+                P.serve()
+            request.assert_not_called()
+        self.assertIn("not repeating the request sent at 2030-12-17T12:00:00", out.getvalue())
 
     def test_stopped_refresh_never_starts_scheduler(self):
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp, patch.object(P, "RUNTIME", Path(tmp)), \

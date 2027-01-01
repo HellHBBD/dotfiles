@@ -327,6 +327,7 @@ REASONS = {
     "active": "Waiting for quota reset",
     "window_ending": "Reset just passed; waiting out the safety buffer",
     "weekly_exhausted": "Weekly quota exhausted",
+    "weekly_reset": "Waiting for the weekly reset or the first allowed request after it",
     "weekly_reset_buffer": "Waiting for the weekly reset safety buffer",
     "request_unconfirmed": "Request sent; quota window not confirmed yet",
     "request_backoff": "Waiting before retry",

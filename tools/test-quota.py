@@ -696,6 +696,7 @@ class Display(Tests):
             ("Waiting for reset", {}),
             ("Waiting for reset", {"decision": "window_ending"}),
             ("Weekly exhausted", {"decision": "weekly_exhausted", "weekly": full}),
+            ("Weekly reset", {"decision": "weekly_reset"}),
             ("Window unconfirmed", {"decision": "request_unconfirmed"}),
             ("State unknown", {"decision": "ambiguous_prior_window"}),
             ("Retry pending", {"decision": "request_backoff"}),

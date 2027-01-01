@@ -45,6 +45,7 @@ UNCONFIRMED = "Window unconfirmed"
 RETRY = "Retry pending"
 CLOSED = "Outside active hours"
 WEEKLY = "Weekly exhausted"
+WEEK_RESET = "Weekly reset"
 NO_QUOTA = "Quota unavailable"
 STOPPED = "Scheduler stopped"
 DISABLED = "Disabled"
@@ -526,6 +527,7 @@ class Codex(Scheduler):
             "window_ending": active,
             "weekly_reset_buffer": (WAITING, None),
             "weekly_exhausted": (WEEKLY, margin(weekly_reset)),
+            "weekly_reset": (WEEK_RESET, deadline),
             "request_backoff": (RETRY, None),
             "request_unconfirmed": (UNCONFIRMED, None),
             "outside_active_hours": (CLOSED, None),
