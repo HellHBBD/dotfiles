@@ -1,4 +1,5 @@
 local keymap = vim.keymap.set
+local is_windows = vim.fn.has('win32') == 1
 vim.g.mapleader = ' '
 
 -- reload init.lua
@@ -53,6 +54,11 @@ exit "$status"
 end
 
 local function build_current_file(run)
+	if is_windows then
+		vim.notify('F6/F7 need tmux and Bash, so they do not work on Windows', vim.log.levels.WARN)
+		return
+	end
+
 	local file = vim.api.nvim_buf_get_name(0)
 	if file == '' then
 		vim.notify('Save the current file before building', vim.log.levels.WARN)
@@ -133,12 +139,9 @@ keymap(
 )
 
 -- Make current file executable
-keymap(
-	'n',
-	'<leader>x',
-	'<cmd>!chmod +x %<CR>',
-	{ desc = 'Make current file executable', silent = true }
-)
+keymap('n', '<leader>x', is_windows and function()
+	vim.notify('Windows has no executable bit, so there is nothing to change', vim.log.levels.WARN)
+end or '<cmd>!chmod +x %<CR>', { desc = 'Make current file executable', silent = true })
 
 -- neovim native plugins manager
 keymap('n', '<leader>u', function()
@@ -167,7 +170,9 @@ keymap('n', '<leader>r', function()
 	local fname = vim.fn.expand('%') -- 取得檔案名稱
 	local outname = fname:gsub('%.%w+$', '') -- 去掉副檔名做輸出檔名
 
-	if ft == 'c' then
+	if is_windows and (ft == 'c' or ft == 'cpp') then
+		vim.notify('Running C/C++ files is not supported on Windows', vim.log.levels.WARN)
+	elseif ft == 'c' then
 		vim.cmd('!gcc ' .. fname .. ' -o ' .. outname .. ' && ./' .. outname)
 	elseif ft == 'cpp' then
 		vim.cmd('!g++ ' .. fname .. ' -o ' .. outname .. ' && ./' .. outname)

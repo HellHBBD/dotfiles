@@ -11,30 +11,13 @@ matches:
   - regex: ';github\(\s*(?P<user>[A-Za-z0-9-]+)\s*,\s*(?P<repo>[A-Za-z0-9._-]+)\s*\)'
     replace: "{{output}}"
     vars:
-      - name: action
+      - name: output
         type: choice
         params:
           values:
             - label: "Git clone"
-              id: "clone"
+              id: "git clone git@github.com:{{user}}/{{repo}}.git"
             - label: "SSH URL"
-              id: "ssh"
+              id: "git@github.com:{{user}}/{{repo}}.git"
             - label: "GitHub URL"
-              id: "url"
-
-      - name: output
-        type: shell
-        params:
-          shell: bash
-          cmd: |
-            case "{{action}}" in
-              clone)
-                printf 'git clone git@github.com:{{user}}/{{repo}}.git'
-                ;;
-              ssh)
-                printf 'git@github.com:{{user}}/{{repo}}.git'
-                ;;
-              url)
-                printf 'https://github.com/{{user}}/{{repo}}'
-                ;;
-            esac
+              id: "https://github.com/{{user}}/{{repo}}"

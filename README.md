@@ -276,6 +276,41 @@ git clone https://github.com/tmux-plugins/tpm ~/.config/tmux/plugins/tpm
 
 Neovim 首次啟動需要網路下載 plugins 與 Mason tools。
 
+## Windows
+
+Windows 筆電與 Arch 共用同一個儲存庫。Arch 仍使用 Stow；Windows 由 `windows/install.ps1` 建立連結，適用內建的 Windows PowerShell 5.1。
+
+共用的設定只有 Neovim、格式化工具、Git、Espanso 一般片語與 Rex 的 Lua 檔案，其餘套件與 `rex-init.sh` 只供 Linux 使用。Ruff 在 Windows 上從 `%APPDATA%\ruff` 讀取使用者設定，因此連結到該處，而不是 `%USERPROFILE%\.config\ruff`。
+
+事前準備（**手動**）：
+
+- 安裝 Git 與需要的程式。腳本只列出缺少的程式，不會安裝。
+- 啟用開發人員模式（設定 → 更新與安全性 → 開發人員專用），或以同一個使用者的系統管理員身分開啟 PowerShell。檔案符號連結需要其中一項。
+- 在該機器自行建立 `%USERPROFILE%\.config\git\identity`，寫入 `user.name` 與 `user.email`。
+
+在儲存庫目錄中先檢查，再套用：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\install.ps1
+powershell -ExecutionPolicy Bypass -File windows\install.ps1 -Apply
+```
+
+加上 `-PrivateRoot C:\path\to\dotfiles-private` 會另外連結私人 overlay 的 `personal.yml`，不會連結 Git 身分。
+
+只要有任何目標已存在且不是正確的連結，腳本就會列出全部衝突並停止，不會覆蓋、移動或刪除檔案。Espanso 首次啟動時會自行建立 `default.yml` 與 `base.yml`，請先自行移開。可以重複執行；新增或移動儲存庫中的檔案後請再執行一次。
+
+移除連結時只刪除連結本身，儲存庫中的檔案不受影響：
+
+```powershell
+# 目錄連結（junction）：不可加上 /s，也不要使用 Remove-Item -Recurse
+cmd /c rmdir "$env:LOCALAPPDATA\nvim"
+
+# 檔案符號連結
+cmd /c del "$env:USERPROFILE\.gitconfig"
+```
+
+Neovim 的 `lazy-lock.json` 也在連結的目錄中，在 Windows 更新外掛會修改儲存庫。F6、F7、`<leader>x`，以及以 `<leader>r` 執行 C/C++，在 Windows 上只會顯示不支援的訊息。
+
 ## 測試
 
 ```bash

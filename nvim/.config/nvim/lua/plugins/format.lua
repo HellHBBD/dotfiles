@@ -61,6 +61,10 @@ return {
 			just = { 'just' },
 		},
 		formatters = {
+			stylua = {
+				-- StyLua finds ~/.config through HOME, which Windows does not set
+				env = vim.fn.has('win32') == 1 and { XDG_CONFIG_HOME = config_home } or nil,
+			},
 			prettier = {
 				append_args = function(_, ctx)
 					if

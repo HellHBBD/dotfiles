@@ -25,7 +25,14 @@ return {
 		}
 
 		-- Install missing parsers
-		treesitter.install(parsers)
+		if vim.fn.has('win32') == 1 and vim.fn.executable('tree-sitter') == 0 then
+			vim.notify(
+				'Tree-sitter parsers not installed: tree-sitter is not in PATH',
+				vim.log.levels.WARN
+			)
+		else
+			treesitter.install(parsers)
+		end
 
 		-- Enable Tree-sitter highlighting
 		vim.api.nvim_create_autocmd('FileType', {

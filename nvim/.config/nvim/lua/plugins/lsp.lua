@@ -29,7 +29,8 @@ return {
 			{
 				'saghen/blink.cmp',
 				version = '1.*',
-				build = 'cargo build --release',
+				-- Windows needs the MSVC linker to build it; only its capabilities are used here
+				build = vim.fn.has('win32') == 0 and 'cargo build --release' or nil,
 			},
 		},
 		config = function()
